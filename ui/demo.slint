@@ -34,10 +34,26 @@ export component PlayerScreen inherits Window {
     in property <bool> can-toggle: false;
     in property <bool> can-previous: false;
     in property <bool> can-next: false;
-    in property <string> status: "Waiting for Music Assistant";
+    in property <bool> can-volume: false;
+    // Track title, or the connection status when nothing is playing.
+    in property <string> track-title: "Waiting for server";
+    // The software renderer embeds glyphs only for ASCII and characters seen in
+    // string literals. Track names arrive at runtime, so list the Latin-1 and
+    // Latin Extended-A letters here; the title binding below keeps it in use.
+    private property <string> glyph-coverage: "¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĲĳĴĵĶķĸĹĺĻļĽľĿŀŁłŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſ‘’“”–—•";
+    in property <string> subtitle: "";
+    in property <bool> has-progress: false;
+    // Fraction of the track played, 0 to 1 (0 when the duration is unknown).
+    in property <float> progress: 0;
+    in property <string> elapsed: "";
+    in property <string> duration: "";
+    // Group volume, 0 to 100. The slider writes it while dragging.
+    in-out property <int> volume: 0;
+    out property <bool> volume-dragging: volume-area.pressed;
     callback toggle-playback();
     callback previous-track();
     callback next-track();
+    callback volume-changed(int);
 
     width: 1280px;
     height: 720px;
@@ -54,42 +70,81 @@ export component PlayerScreen inherits Window {
         border-color: #27364a;
 
         Text {
-            x: 30px;
-            y: 46px;
-            width: parent.width - 60px;
-            height: 62px;
-            text: "Music Assistant";
+            x: 40px;
+            y: 36px;
+            width: parent.width - 80px;
+            height: 58px;
+            text: root.track-title == root.glyph-coverage ? "" : root.track-title;
+            overflow: elide;
             horizontal-alignment: center;
             vertical-alignment: center;
-            font-size: 47px;
+            font-size: 40px;
             font-weight: 700;
             color: #edf5ff;
         }
 
         Text {
-            x: 30px;
-            y: 119px;
-            width: parent.width - 60px;
-            height: 42px;
-            text: root.status;
+            x: 40px;
+            y: 96px;
+            width: parent.width - 80px;
+            height: 40px;
+            text: root.subtitle;
+            overflow: elide;
             horizontal-alignment: center;
             vertical-alignment: center;
-            font-size: 28px;
+            font-size: 26px;
             color: #9eb0c6;
         }
 
-        for bar[index] in [22, 64, 122, 64, 22] : Rectangle {
-            x: (parent.width - 172px) / 2 + index * 38px;
-            y: 258px - self.height / 2;
-            width: 20px;
-            height: bar * 1px;
-            border-radius: 10px;
-            background: root.playing ? #68cdbd : #50677c;
+        if root.has-progress : Rectangle {
+            x: 60px;
+            y: 160px;
+            width: parent.width - 120px;
+            height: 64px;
+
+            Rectangle {
+                y: 0px;
+                width: parent.width;
+                height: 10px;
+                border-radius: 5px;
+                background: #273344;
+
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * Math.clamp(root.progress, 0, 1);
+                    height: parent.height;
+                    border-radius: parent.border-radius;
+                    background: #68cdbd;
+                }
+            }
+
+            Text {
+                x: 0px;
+                y: 22px;
+                width: 160px;
+                height: 32px;
+                text: root.elapsed;
+                vertical-alignment: center;
+                font-size: 22px;
+                color: #9eb0c6;
+            }
+
+            Text {
+                x: parent.width - self.width;
+                y: 22px;
+                width: 160px;
+                height: 32px;
+                text: root.duration;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-size: 22px;
+                color: #9eb0c6;
+            }
         }
 
         TransportButton {
             x: 90px;
-            y: 396px;
+            y: 276px;
             enabled: root.can-previous;
             label: "Previous track";
             icon: @image-url("icons/previous.png");
@@ -98,7 +153,7 @@ export component PlayerScreen inherits Window {
 
         TransportButton {
             x: (parent.width - self.width) / 2;
-            y: 368px;
+            y: 248px;
             primary: true;
             enabled: root.can-toggle;
             label: root.playing ? "Pause" : "Play";
@@ -108,11 +163,85 @@ export component PlayerScreen inherits Window {
 
         TransportButton {
             x: parent.width - self.width - 90px;
-            y: 396px;
+            y: 276px;
             enabled: root.can-next;
             label: "Next track";
             icon: @image-url("icons/next.png");
             activated => { root.next-track(); }
         }
+
+        Text {
+            x: 40px;
+            y: 466px;
+            width: 100px;
+            height: 44px;
+            text: "Vol";
+            vertical-alignment: center;
+            font-size: 26px;
+            color: root.can-volume ? #9eb0c6 : #50677c;
+        }
+
+        volume-track := Rectangle {
+            x: 150px;
+            y: 483px;
+            width: parent.width - 300px;
+            height: 10px;
+            border-radius: 5px;
+            background: #273344;
+
+            Rectangle {
+                x: 0px;
+                width: parent.width * root.volume / 100;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                background: root.can-volume ? #68cdbd : #50677c;
+            }
+        }
+
+        Rectangle {
+            x: volume-track.x + volume-track.width * root.volume / 100 - self.width / 2;
+            y: volume-track.y + (volume-track.height - self.height) / 2;
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: !root.can-volume ? #50677c : volume-area.pressed ? #8fddd0 : #ecf4ff;
+        }
+
+        Text {
+            x: parent.width - 140px;
+            y: 466px;
+            width: 100px;
+            height: 44px;
+            text: root.volume + "%";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            font-size: 26px;
+            color: root.can-volume ? #edf5ff : #50677c;
+        }
+
+        // A tall touch target around the track; the knob follows the finger.
+        volume-area := TouchArea {
+            x: volume-track.x - 22px;
+            y: volume-track.y - 35px;
+            width: volume-track.width + 44px;
+            height: 80px;
+            enabled: root.can-volume;
+            accessible-role: slider;
+            accessible-label: "Volume";
+            accessible-value: root.volume;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.set-volume-at(self.mouse-x - 22px);
+                }
+            }
+            moved => {
+                root.set-volume-at(self.mouse-x - 22px);
+            }
+        }
+    }
+
+    function set-volume-at(offset: length) {
+        root.volume = Math.round(Math.clamp(offset / volume-track.width, 0, 1) * 100);
+        root.volume-changed(root.volume);
     }
 }

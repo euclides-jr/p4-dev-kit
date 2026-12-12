@@ -227,7 +227,7 @@ pub(super) async fn handshake(
         "type": "client/hello",
         "payload": {
             "name": "ESP32-P4",
-            "supported_roles": ["player@v1", "controller@v1"],
+            "supported_roles": ["player@v1", "controller@v1", "metadata@v1"],
             "player@v1_support": {
                 "supported_formats": [{
                     "codec": "pcm",
@@ -275,6 +275,8 @@ pub(super) async fn run_session(
     let mut decrypt_total_us = 0u64;
     let mut next_probe = Instant::now();
     let mut next_control_poll = next_probe;
+    // Volume drags produce a value per touch sample; send at most this often.
+    let mut next_volume_send = next_probe;
     let mut receive_deadline = next_probe + Duration::from_secs(30);
     let mut clock = super::clock::ClockFilter::default();
     let mut burst_start = next_probe;
@@ -434,6 +436,23 @@ pub(super) async fn run_session(
                     )
                     .await?;
                     log::info!("Sendspin control sent: {}", command.name());
+                } else if can_send_control
+                    && Instant::now() >= next_volume_send
+                    && let Some(volume) = controller::take_volume_request()
+                    && controller::state().allows(controller::Command::Volume)
+                {
+                    next_volume_send = Instant::now() + Duration::from_millis(100);
+                    send_json(
+                        socket,
+                        &mut transport,
+                        &serde_json::json!({
+                            "type": "client/command",
+                            "payload": { "controller": { "command": "volume", "volume": volume } }
+                        }),
+                        plaintext,
+                        tx_frame,
+                    )
+                    .await?;
                 }
                 continue;
             }
@@ -601,10 +620,50 @@ pub(super) async fn run_session(
                 let group: Envelope<'_, GroupState<'_>> = decode_json(&plaintext[..len])?;
                 controller::set_playing(group.payload.playback_state == "playing");
             }
-            "server/state" if controller_active => {
-                let state: Envelope<'_, ServerState<'_>> = decode_json(&plaintext[..len])?;
-                if let Some(state) = state.payload.controller {
+            "server/state" => {
+                // Metadata is cosmetic: a message this client cannot parse
+                // must not end the audio session.
+                let Ok(state) = decode_json::<Envelope<'_, ServerState<'_>>>(&plaintext[..len])
+                else {
+                    log::warn!("Sendspin: ignoring unparsable server/state");
+                    continue;
+                };
+                if let Some(state) = state.payload.controller
+                    && controller_active
+                {
                     controller::set_supported(&state.supported_commands);
+                    if let Some(volume) = state.volume {
+                        controller::set_volume(volume);
+                    }
+                }
+                if let Some(metadata) = state.payload.metadata {
+                    // Anchor to the local clock; before clock sync, assume
+                    // the metadata describes this moment.
+                    let effective = clock.client_time(metadata.timestamp).unwrap_or(arrived);
+                    log::info!(
+                        "Sendspin metadata: title={:?} artist={:?} progress={:?}",
+                        metadata.title.as_deref().unwrap_or(""),
+                        metadata.artist.as_deref().unwrap_or(""),
+                        metadata
+                            .progress
+                            .as_ref()
+                            .map(|p| (p.track_progress, p.track_duration, p.playback_speed)),
+                    );
+                    controller::set_track(
+                        controller::Track {
+                            title: controller::Text::new(metadata.title.as_deref().unwrap_or("")),
+                            artist: controller::Text::new(
+                                metadata.artist.as_deref().unwrap_or(""),
+                            ),
+                            progress: metadata.progress.map(|progress| controller::Progress {
+                                anchor_us: effective,
+                                position_ms: progress.track_progress,
+                                duration_ms: progress.track_duration.max(0),
+                                speed: progress.playback_speed.max(0),
+                            }),
+                        },
+                        effective,
+                    );
                 }
             }
             "server/time" => {
@@ -712,12 +771,33 @@ struct GroupState<'a> {
 struct ControllerState<'a> {
     #[serde(borrow)]
     supported_commands: self::alloc::vec::Vec<&'a str>,
+    volume: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct MetadataProgress {
+    track_progress: i64,
+    track_duration: i64,
+    playback_speed: i64,
+}
+
+#[derive(Deserialize)]
+struct Metadata<'a> {
+    timestamp: i64,
+    // Cow: escaped JSON strings (quotes, \uXXXX) cannot be borrowed.
+    #[serde(borrow)]
+    title: Option<self::alloc::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    artist: Option<self::alloc::borrow::Cow<'a, str>>,
+    progress: Option<MetadataProgress>,
 }
 
 #[derive(Deserialize)]
 struct ServerState<'a> {
     #[serde(borrow)]
     controller: Option<ControllerState<'a>>,
+    #[serde(borrow)]
+    metadata: Option<Metadata<'a>>,
 }
 
 #[derive(Deserialize)]

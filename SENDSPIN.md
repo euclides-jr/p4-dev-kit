@@ -10,12 +10,25 @@ export SENDSPIN_IDENTITY_KEY="$(cat ~/.config/p4-dev-kit/sendspin-identity)"
 cargo build
 ```
 
-Reuse the key on subsequent builds. It is embedded in the firmware, so keep the key and firmware private. Authorize the identity in Music Assistant and select the ESP32-P4 player. The client connects to port 8927 and supports 96 kHz, 16-bit stereo PCM, volume and mute. Continuous sample-rate correction is not implemented.
+Reuse the key on subsequent builds. It is embedded in the firmware, so keep the key and firmware private. Authorize the identity in Music Assistant and select the ESP32-P4 player. The client connects to port 8927 and supports 48 kHz, 16-bit stereo PCM, volume and mute. The player advertises a 576,000-byte receive window, 500 ms startup lead, and 400 ms ongoing lead. A 3 MiB PSRAM queue absorbs bursts and uses TCP backpressure when full. The firmware averages left and right before I²S for the onboard mono ES8311 output.
 
-The codec uses a 24.576 MHz MCLK (256 Fs). The vendored es8311 0.1.1 driver adds the missing 24.576 MHz/96 kHz coefficient from Espressif’s esp_codec_dev driver. PCM and transport buffers are sized for the doubled data rate.
+The touchscreen sends Previous, Play/Pause, and Next to the current Music Assistant group. Controls become available when Music Assistant activates the Sendspin controller role and advertises the applicable commands. The center icon follows the group’s playback state.
+
+The queue retains server timestamps until rendering. The clock filter estimates offset and drift from timestamped probes. I²S descriptor progress determines the local presentation schedule, which inserts silence or trims late samples at discontinuities and interpolates small frame corrections during playback. Stream end, a full clear, and disconnect discard queued audio and stop I²S output. A timestamped clear keeps the queued prefix before that timestamp. Samples already submitted to I²S can take up to about 80 ms to play after a timestamped clear.
+
+The codec uses a 12.288 MHz MCLK (256 Fs). At 48 kHz the PCM stream uses 192,000 bytes per second before transport overhead.
+
+Wi-Fi, the Sendspin session, and I²S run on core 0. I²S refills use its interrupt executor. Slint, DSI scanout setup, and touch polling run on core 1. USB host polling runs on core 0 alongside the network tasks. The P4 HAL serializes ROM cache range operations across cores because both DSI and I²S DMA use them. The serial log reports submitted PCM bytes, sampled post-volume peak, queue depth, and maximum refill gap. The two decryption buffers use internal SRAM when space is available.
 
 The P4 uses cached SRAM, unlike the S3 reference implementation. DMA descriptors must occupy separate cache lines so a CPU refill cannot overwrite ownership updates made by DMA. ESP-Hosted RPC replies are decoded into persistent buffers to avoid large nested stack copies. The SDIO receive buffer holds up to 64 KiB per batch; the network queues accommodate a full batch without waiting for RX space while TCP acknowledgements need sending.
 
-A temporary TCP diagnostic received and acknowledged 8 MiB at about 999 KiB/s. The test endpoint is not included in the normal firmware. Playback still needs an audible continuity check after hardware changes.
+A temporary TCP diagnostic received and acknowledged 8 MiB at about 999 KiB/s. The test endpoint is not included in the normal firmware. On-board playback continuity and synchronization require a Music Assistant playback check.
 
-Volume commands from Music Assistant are retained across Sendspin and Wi-Fi reconnections while the board remains powered. Volume commands received during clock synchronization are accepted as well. A board restart or power cycle starts at the default 25%; settings are not written to flash.
+Volume and mute apply during rendering, so they affect audio already queued in PSRAM. Commands received during clock synchronization take effect and persist across Sendspin and Wi-Fi reconnects. A board restart or power cycle restores 25% volume with mute off.
+
+Run the portable framing, clock, and PCM tests from the repository root:
+
+```sh
+rustc --edition 2024 --test src/lib.rs -o /tmp/p4-sendspin-tests
+/tmp/p4-sendspin-tests
+```

@@ -122,13 +122,19 @@ impl Hosted {
         with_timeout(Duration::from_millis(500), wait_for_credit)
             .await
             .map_err(|_| Error::Timeout)??;
-        self.card
-            .cmd53_write::<BLOCK>(
+        with_timeout(
+            Duration::from_secs(2),
+            self.card.cmd53_write::<BLOCK>(
                 FUNCTION,
                 FIFO_END - len as u32,
                 &frame[..len.next_multiple_of(4)],
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| {
+            esp_println::println!("ESP-Hosted SDIO TX stalled");
+            Error::Timeout
+        })??;
         self.tx_buffers = (self.tx_buffers + 1) & TX_MASK;
         Ok(())
     }
@@ -376,7 +382,9 @@ impl Hosted {
                     }
                 }
             };
+            let mut active = false;
             for (interface, payload) in frames {
+                active = true;
                 if decode_rpc(interface, payload, &mut self.message) {
                     self.handle_event();
                 } else if interface == 1 && self.associated && payload.len() <= MTU {
@@ -395,6 +403,7 @@ impl Hosted {
                 LinkState::Down
             });
             if let Some(packet) = runner.try_tx_buf() {
+                active = true;
                 let result = if self.associated {
                     let frame: &mut [u8] = &mut *tx;
                     let len = HEADER + packet.len();
@@ -415,7 +424,13 @@ impl Hosted {
                 runner.tx_done();
                 result?;
             }
-            Timer::after_millis(3).await;
+            if active {
+                // Let the network stack consume RX and enqueue ACKs before
+                // polling SDIO again. Throttle only when traffic is idle.
+                embassy_futures::yield_now().await;
+            } else {
+                Timer::after_millis(3).await;
+            }
         }
     }
 

@@ -46,6 +46,10 @@ const CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
 const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
 const CACHE_MAP_L2_CACHE: u32 = 1 << 5;
 
+// ROM range operations program the P4's shared cache synchronization engine.
+// DSI and GDMA can request them from different cores, including from interrupts.
+static CACHE_RANGE_LOCK: esp_sync::RawMutex = esp_sync::RawMutex::new();
+
 /// Cache buses that back the value at `addr`.
 fn cache_l2_bus(addr: u32) -> u32 {
     let internal = memory_range!("DRAM").contains(&addr);
@@ -58,7 +62,7 @@ pub(crate) unsafe fn cache_writeback_addr(addr: u32, size: u32) {
         fn Cache_WriteBack_Addr(bus: u32, addr: u32, size: u32) -> i32;
     }
 
-    unsafe {
+    CACHE_RANGE_LOCK.lock(|| unsafe {
         // Complete and publish CPU stores before asking ROM to clean dirty
         // cache lines. The ROM call takes integer addresses, not Rust pointers.
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -70,7 +74,7 @@ pub(crate) unsafe fn cache_writeback_addr(addr: u32, size: u32) {
         }
         core::arch::asm!("fence iorw, iorw", options(nostack));
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
+    });
 }
 
 /// Invalidate a specific range of data in the cache.
@@ -79,13 +83,13 @@ pub(crate) unsafe fn cache_invalidate_addr(addr: u32, size: u32) {
         fn Cache_Invalidate_Addr(bus: u32, addr: u32, size: u32);
     }
 
-    unsafe {
+    CACHE_RANGE_LOCK.lock(|| unsafe {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         core::arch::asm!("fence iorw, iorw", options(nostack));
         Cache_Invalidate_Addr(CACHE_MAP_L1_DCACHE | cache_l2_bus(addr), addr, size);
         core::arch::asm!("fence iorw, iorw", options(nostack));
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
+    });
 }
 
 pub(crate) unsafe fn cache_invalidate_icache_addr(addr: u32, size: u32) {
@@ -93,13 +97,13 @@ pub(crate) unsafe fn cache_invalidate_icache_addr(addr: u32, size: u32) {
         fn Cache_Invalidate_Addr(bus: u32, addr: u32, size: u32);
     }
 
-    unsafe {
+    CACHE_RANGE_LOCK.lock(|| unsafe {
         Cache_Invalidate_Addr(
             CACHE_MAP_L1_ICACHE_0 | CACHE_MAP_L1_ICACHE_1 | cache_l2_bus(addr),
             addr,
             size,
         );
-    }
+    });
 }
 
 #[cfg(i2s_driver_supported)]

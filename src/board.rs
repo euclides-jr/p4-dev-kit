@@ -95,21 +95,6 @@ pub async fn run(spawner: Spawner) -> ! {
     }
     Timer::after_millis(1000).await;
 
-    let framebuffer = waveshare_5dsi_touch_a::allocate_framebuffer();
-    let backbuffer = waveshare_5dsi_touch_a::allocate_framebuffer();
-    // Set to false to remove the preview and route camera events elsewhere.
-    const ENABLE_PREVIEW: bool = false;
-    let mut app = App::new(ENABLE_PREVIEW).expect("initialize Slint demo");
-    app.draw(&mut framebuffer.0).await;
-
-    esp_println::println!("Slint framebuffer drawn");
-    let touch = gt911::Gt911::detect(&mut i2c);
-    esp_println::println!("GT911 touchscreen detected: {}", touch.is_some());
-    if let Some(touch) = &touch {
-        if let Err(error) = touch.check_status(&mut i2c) {
-            esp_println::println!("GT911 status check failed: {error:?}");
-        }
-    }
     let amplifier = Output::new(peripherals.GPIO53, Level::Low, OutputConfig::default());
     let audio = match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, audio::i2s_config()) {
         Ok(i2s) => {
@@ -139,26 +124,88 @@ pub async fn run(spawner: Spawner) -> ! {
         && option_env!("SENDSPIN_SERVER_IP").is_some()
         && option_env!("SENDSPIN_IDENTITY_KEY").is_some()
     {
-        let layout =
-            core::alloc::Layout::from_size_align(crate::sendspin::pcm::PSRAM_BYTES, 4).unwrap();
-        let memory = unsafe {
-            esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
-        };
-        if memory.is_null() {
-            esp_println::println!("Sendspin: unable to allocate PSRAM buffers");
+        use crate::sendspin::pcm;
+        use esp_alloc::MemoryCapability::{External, Internal};
+
+        let buffers = allocate_sendspin_buffer(pcm::PSRAM_BYTES, External);
+        let crypto = allocate_sendspin_buffer(pcm::CRYPTO_BYTES, Internal).or_else(|| {
+            esp_println::println!("Sendspin: using PSRAM for crypto buffers");
+            allocate_sendspin_buffer(pcm::CRYPTO_BYTES, External)
+        });
+        if let (Some(buffers), Some(crypto)) = (buffers, crypto) {
+            pcm::init(
+                alloc::boxed::Box::leak(buffers),
+                alloc::boxed::Box::leak(crypto),
+            );
+            // Refill I2S while the UI executor is busy rendering a frame.
+            static AUDIO_EXECUTOR: StaticCell<esp_rtos::embassy::InterruptExecutor<2>> =
+                StaticCell::new();
+            let audio_spawner = AUDIO_EXECUTOR
+                .init(esp_rtos::embassy::InterruptExecutor::new(
+                    peripherals.FROM_CPU_INTR2,
+                ))
+                .start(esp_hal::interrupt::Priority::Priority1);
+            let (tx, amplifier) = audio.playback_parts();
+            spawner.spawn(crate::audio::log_playback().expect("spawn audio logger once"));
+            audio_spawner.spawn(crate::audio::playback(tx, amplifier).expect("spawn audio once"));
         } else {
-            unsafe {
-                memory.write_bytes(0, layout.size());
-            }
-            let memory = unsafe { core::slice::from_raw_parts_mut(memory, layout.size()) };
-            crate::sendspin::pcm::init(memory);
-            spawner.spawn(crate::audio::playback(audio).unwrap());
+            esp_println::println!("Sendspin: unable to allocate playback buffers");
         }
     }
 
+    // Construct and drive Slint and DSI on core 1. The blocking I2C bus is
+    // handed over after codec setup, before its touch interrupt is installed.
+    static DISPLAY_STACK: ConstStaticCell<Stack<{ 24 * 1024 }>> =
+        ConstStaticCell::new(Stack::new());
+    static DISPLAY_EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+    let dsi = peripherals.MIPI_DSI;
+    let vdma = peripherals.VDMA_CH0;
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        peripherals.FROM_CPU_INTR1,
+        DISPLAY_STACK.take(),
+        move || {
+            DISPLAY_EXECUTOR
+                .init(esp_rtos::embassy::Executor::new())
+                .run(|spawner| {
+                    spawner.spawn(
+                        run_display(spawner, dsi, vdma, i2c, backlight_setup)
+                            .expect("spawn display once"),
+                    );
+                });
+        },
+    );
+
+    // USB host stays off the display executor so rendering cannot delay its polling.
+    spawner.spawn(usb_host::run(Usb::new_hs(peripherals.USB_HS)).expect("spawn USB host once"));
+    spawner.spawn(crate::wifi::run(slot, reset, spawner).expect("spawn Wi-Fi task once"));
+    core::future::pending().await
+}
+
+#[embassy_executor::task]
+async fn run_display(
+    spawner: Spawner,
+    dsi: esp_hal::peripherals::MIPI_DSI<'static>,
+    vdma: esp_hal::peripherals::VDMA_CH0<'static>,
+    mut i2c: I2c<'static, esp_hal::Blocking>,
+    backlight_setup: bool,
+) {
+    let framebuffer = waveshare_5dsi_touch_a::allocate_framebuffer();
+    let backbuffer = waveshare_5dsi_touch_a::allocate_framebuffer();
+    let mut app = App::new().expect("initialize player screen");
+    app.draw(&mut framebuffer.0);
+
+    esp_println::println!("Slint framebuffer drawn");
+    let touch = gt911::Gt911::detect(&mut i2c);
+    esp_println::println!("GT911 touchscreen detected: {}", touch.is_some());
+    if let Some(touch) = &touch {
+        if let Err(error) = touch.check_status(&mut i2c) {
+            esp_println::println!("GT911 status check failed: {error:?}");
+        }
+    }
     let mut bus = MipiDsi::new(
-        peripherals.MIPI_DSI,
-        peripherals.VDMA_CH0,
+        dsi,
+        vdma,
         DsiConfig::default()
             .with_num_data_lanes(DataLanes::_2)
             .with_lane_bit_rate_mbps(waveshare_5dsi_touch_a::LANE_BIT_RATE_MBPS),
@@ -172,30 +219,27 @@ pub async fn run(spawner: Spawner) -> ! {
             &[&mut framebuffer.0, &mut backbuffer.0],
         )
         .expect("start MIPI-DSI video stream");
-    esp_println::println!("Waveshare 5-DSI-TOUCH-A display is streaming");
-    static USB_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
-    static USB_EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
-    let usb_hs = peripherals.USB_HS;
-    // Keep isochronous polling active while the main core decodes and draws.
-    esp_rtos::start_second_core(
-        peripherals.CPU_CTRL,
-        peripherals.FROM_CPU_INTR1,
-        USB_STACK.take(),
-        move || {
-            let usb = Usb::new_hs(usb_hs);
-            USB_EXECUTOR
-                .init(esp_rtos::embassy::Executor::new())
-                .run(|spawner| {
-                    spawner.spawn(usb_host::run(usb).expect("spawn the USB host task once"));
-                });
-        },
+    esp_println::println!(
+        "Waveshare 5-DSI-TOUCH-A display is streaming on {:?}",
+        esp_hal::system::Cpu::current()
     );
-    spawner
-        .spawn(gt911::run(touch, i2c, backlight_setup).expect("spawn the display I2C task once"));
-    spawner.spawn(crate::wifi::run(slot, reset, spawner).expect("spawn Wi-Fi task once"));
+    spawner.spawn(gt911::run(touch, i2c, backlight_setup).expect("spawn display I2C once"));
+    let bridge = esp_hal::peripherals::MIPI_DSI_BRIDGE::regs();
+    let mut underrun_checks = 0;
+    let mut report_at = embassy_time::Instant::now() + Duration::from_secs(5);
     loop {
-        let updated = app.update();
-        if app.draw(display.framebuffer_mut()).await {
+        if bridge.int_raw().read().underrun().bit_is_set() {
+            bridge.int_clr().write(|w| w.underrun().clear_bit_by_one());
+            underrun_checks += 1;
+        }
+        let now = embassy_time::Instant::now();
+        if now >= report_at {
+            esp_println::println!("Display scanout underrun checks in last 5 s: {underrun_checks}");
+            underrun_checks = 0;
+            report_at = now + Duration::from_secs(5);
+        }
+        app.update();
+        if app.draw(display.framebuffer_mut()) {
             display.commit();
             if embassy_time::with_timeout(
                 Duration::from_millis(100),
@@ -207,8 +251,27 @@ pub async fn run(spawner: Spawner) -> ! {
                 esp_println::println!("Display VSYNC missing; waiting before drawing again");
                 display.wait_for_vsync_async().await;
             }
-            app.presented(updated);
+            app.presented();
         }
-        Timer::after(Duration::from_millis(if updated { 1 } else { 16 })).await;
+        Timer::after_millis(16).await;
+    }
+}
+
+fn allocate_sendspin_buffer(
+    len: usize,
+    capability: esp_alloc::MemoryCapability,
+) -> Option<alloc::boxed::Box<[u8]>> {
+    let layout = core::alloc::Layout::array::<u8>(len).unwrap();
+    // SAFETY: The allocation is unique and uses the global allocator. All bytes
+    // are initialized before ownership passes to the boxed slice.
+    unsafe {
+        let memory = esp_alloc::HEAP.alloc_caps(capability.into(), layout);
+        if memory.is_null() {
+            return None;
+        }
+        memory.write_bytes(0, len);
+        Some(alloc::boxed::Box::from_raw(
+            core::ptr::slice_from_raw_parts_mut(memory, len),
+        ))
     }
 }

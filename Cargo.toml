@@ -48,7 +48,6 @@ embassy-net = { version = "0.9", features = ["dhcpv4", "icmp", "auto-icmp-echo-r
 embassy-net-driver-channel = "0.4"
 esp-hosted = "0.1.14"
 micropb = "0.3"
-zune-jpeg = { version = "0.5.15", default-features = false }
 
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
@@ -71,3 +70,46 @@ opt-level     = 3
 esp-hal = { path = "vendor/esp-hal" }
 
 es8311 = { path = "vendor/es8311" }
+
+[profile.dev.package.chacha20]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.poly1305]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.snow]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.smoltcp]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.embassy-net]
+opt-level = 3
+
+# Crypto hot loops use the same checking policy as release builds. The protocol
+# still checks lengths and authenticates every Noise message.
+[profile.dev.package.cipher]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.aead]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.universal-hash]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.crypto-common]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

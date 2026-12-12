@@ -1451,6 +1451,19 @@ where
     data_format: DataFormat,
 }
 
+impl<'d> I2sTx<'d, Async> {
+    /// Converts the transmitter to polling mode and releases its DMA interrupt.
+    pub fn into_blocking(self) -> I2sTx<'d, Blocking> {
+        I2sTx {
+            i2s: self.i2s,
+            tx_channel: self.tx_channel.into_blocking(),
+            _guard: self._guard,
+            #[cfg(i2s_version = "1")]
+            data_format: self.data_format,
+        }
+    }
+}
+
 impl<Dm> core::fmt::Debug for I2sTx<'_, Dm>
 where
     Dm: DriverMode,

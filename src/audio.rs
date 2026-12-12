@@ -10,7 +10,7 @@ use esp_hal::{
 };
 
 const CODEC_ADDRESS: u8 = 0x18;
-pub const SAMPLE_RATE: u32 = 96_000;
+use crate::sendspin::SAMPLE_RATE;
 const MCLK_HZ: u32 = SAMPLE_RATE * 256;
 
 pub fn i2s_config() -> TdmConfig {
@@ -142,51 +142,107 @@ impl Audio {
     }
 }
 
+impl Audio {
+    pub fn playback_parts(self) -> (I2sTx<'static, Blocking>, Output<'static>) {
+        (self.tx.into_blocking(), self.amplifier)
+    }
+}
+
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+
+enum PlaybackEvent {
+    Started(esp_hal::system::Cpu),
+    StartFailed(esp_hal::i2s::master::Error),
+    Stopped {
+        queued: usize,
+        free_dma: usize,
+        max_poll_gap: i64,
+    },
+    OwnershipStall {
+        queued: usize,
+    },
+    Progress {
+        submitted: usize,
+        peak: u16,
+        queued: usize,
+        gain: i32,
+        max_poll_gap: i64,
+    },
+}
+
+static PLAYBACK_EVENTS: Channel<CriticalSectionRawMutex, PlaybackEvent, 8> = Channel::new();
+
 #[embassy_executor::task]
-pub async fn playback(audio: Audio) {
+pub async fn log_playback() {
+    loop {
+        match PLAYBACK_EVENTS.receive().await {
+            PlaybackEvent::Started(core) => {
+                esp_println::println!("Sendspin playback started on {core:?}")
+            }
+            PlaybackEvent::StartFailed(error) => {
+                esp_println::println!("Sendspin DMA start failed: {error:?}");
+            }
+            PlaybackEvent::Stopped {
+                queued,
+                free_dma,
+                max_poll_gap,
+            } => {
+                esp_println::println!(
+                    "Sendspin DMA stopped while streaming: queued={queued} bytes, free_dma={free_dma} bytes, max_poll_gap={max_poll_gap} us"
+                );
+            }
+            PlaybackEvent::OwnershipStall { queued } => {
+                esp_println::println!("Sendspin DMA ownership stalled: queued={queued} bytes");
+            }
+            PlaybackEvent::Progress {
+                submitted,
+                peak,
+                queued,
+                gain,
+                max_poll_gap,
+            } => {
+                esp_println::println!(
+                    "Sendspin I2S: submitted={submitted} bytes, peak16={peak}, queued={queued} bytes, gain_q15={gain}, max_poll_gap={max_poll_gap} us"
+                );
+            }
+        }
+    }
+}
+
+#[embassy_executor::task]
+pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'static>) {
     use crate::sendspin::pcm;
-    // Keep about 10 ms per descriptor at 96 kHz (below the 4092-byte DMA limit).
-    const CHUNK: usize = 3840;
+    use embassy_time::Instant;
+
+    // Preserve the P4's 80 ms DMA headroom across executor scheduling gaps.
+    // A 10 ms descriptor stays below GDMA's 4092-byte payload limit.
+    const CHUNK_US: i64 = 10_000;
+    const CHUNK: usize = SAMPLE_RATE as usize / 100 * pcm::FRAME_BYTES;
     const SIZE: usize = CHUNK * 8;
-    let Audio {
-        mut tx,
-        rx: _,
-        mut amplifier,
-    } = audio;
     let mut buffer = esp_hal::dma_tx_stream_buffer!(SIZE, CHUNK);
     loop {
-        let Some(status) = pcm::status() else {
-            Timer::after_millis(10).await;
-            continue;
-        };
-        let now = embassy_time::Instant::now().as_micros() as i64;
-        if status.len == 0 || status.first_time > now || (status.len < SIZE && !status.ended) {
-            Timer::after_millis(2).await;
+        let status = pcm::status();
+        let now = Instant::now().as_micros() as i64;
+        if status.first_time.is_none_or(|first| first > now + 2_000) {
+            Timer::after_millis(1).await;
             continue;
         }
-        pcm::discard_before(now);
-        let Some(ready) = pcm::status() else { continue };
-        if ready.len == 0 {
-            Timer::after_millis(2).await;
-            continue;
-        }
+
         let (descriptors, data) = buffer.split();
         buffer = esp_hal::dma::DmaTxStreamBuf::new(descriptors, data).unwrap();
-        let mut primed = 0;
-        let mut peak = 0u16;
+        pcm::realign();
+        let mut next_play_at = Instant::now().as_micros() as i64;
         buffer.push_with(|target| {
-            let n = pcm::pop(target);
-            primed += n;
-            for sample in target[..n].chunks_exact(2) {
-                peak = peak.max(i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs());
+            for chunk in target.as_chunks_mut::<CHUNK>().0 {
+                pcm::render(chunk, next_play_at);
+                next_play_at += CHUNK_US;
             }
-            target[n..].fill(0);
             target.len()
         });
         let mut transfer = match tx.write(buffer) {
             Ok(transfer) => transfer,
             Err((error, next_tx, next_buffer)) => {
-                esp_println::println!("Sendspin DMA start failed: {error:?}");
+                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::StartFailed(error));
                 tx = next_tx;
                 buffer = next_buffer;
                 Timer::after_millis(10).await;
@@ -194,58 +250,98 @@ pub async fn playback(audio: Audio) {
             }
         };
         amplifier.set_high();
-        esp_println::println!(
-            "Sendspin playback started: {primed} PCM bytes, peak {peak}, amplifier enabled"
-        );
-        let mut last_refill = embassy_time::Instant::now();
-        let mut max_refill_gap_us = 0;
-        let mut min_buffered_bytes = SIZE;
+        let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Started(esp_hal::system::Cpu::current()));
+        let mut last_poll = Instant::now().as_micros() as i64;
+        let mut max_poll_gap = 0;
+        let mut last_progress = last_poll;
+        let mut report_at = last_poll + 5_000_000;
+        let mut submitted = 0;
+        let mut output_peak = 0;
+        let mut measure_peak = true;
         loop {
-            let now = embassy_time::Instant::now();
-            let refill_gap_us = (now - last_refill).as_micros();
-            max_refill_gap_us = max_refill_gap_us.max(refill_gap_us);
-            last_refill = now;
-            let Some(status) = pcm::status() else { break };
-            if transfer.is_done() || status.generation != ready.generation {
-                esp_println::println!(
-                    "Sendspin playback stopped: DMA done={}, generation changed={}, queued={}, refill gap={} us, max gap={} us, min buffered={} bytes",
-                    transfer.is_done(),
-                    status.generation != ready.generation,
-                    status.len,
-                    refill_gap_us,
-                    max_refill_gap_us,
-                    min_buffered_bytes
-                );
+            let current = pcm::status();
+            if current.generation != status.generation {
                 break;
             }
-            let available_bytes = transfer.available_bytes();
-            min_buffered_bytes = min_buffered_bytes.min(SIZE.saturating_sub(available_bytes));
-            if status.ended && status.len == 0 && available_bytes >= SIZE - CHUNK {
+            let now = Instant::now().as_micros() as i64;
+            max_poll_gap = max_poll_gap.max(now - last_poll);
+            if transfer.is_done() {
+                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Stopped {
+                    queued: current.len,
+                    free_dma: transfer.available_bytes(),
+                    max_poll_gap,
+                });
                 break;
             }
-            let draining = available_bytes >= SIZE - 2 * CHUNK;
-            transfer.push_with(|target| {
-                let available = target.len().min(status.len);
-                let count = if (status.ended || draining) && available != 0 {
-                    available.next_multiple_of(CHUNK).min(target.len())
-                } else {
-                    available / CHUNK * CHUNK
-                };
-                if count != 0 {
-                    let n = pcm::pop(&mut target[..count]);
-                    target[n..count].fill(0);
-                    count
-                } else if !status.ended && draining {
-                    // Keep DMA alive through a temporary network gap, as in
-                    // esp-player. Publish only one descriptor of silence.
-                    let silence = target.len().min(CHUNK);
-                    target[..silence].fill(0);
-                    silence
-                } else {
-                    0
+
+            let available = transfer.available_bytes();
+            if available > 0 {
+                last_progress = now;
+            }
+            if now >= report_at {
+                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Progress {
+                    submitted,
+                    peak: output_peak,
+                    queued: current.len,
+                    gain: current.gain,
+                    max_poll_gap,
+                });
+                report_at = now + 5_000_000;
+                submitted = 0;
+                output_peak = 0;
+                measure_peak = true;
+                max_poll_gap = 0;
+            }
+            if now - last_progress > 100_000 {
+                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::OwnershipStall {
+                    queued: current.len,
+                });
+                break;
+            } else if available == SIZE {
+                // DMA reached the end of the chain before it could be extended.
+                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Stopped {
+                    queued: current.len,
+                    free_dma: available,
+                    max_poll_gap,
+                });
+                break;
+            } else if available != 0 {
+                // Ownership returns when a descriptor has been read by DMA.
+                // Keep the predicted boundary inside the poll interval where
+                // it was observed, so the schedule follows the I2S clock.
+                let queued_us = ((SIZE - available) / CHUNK) as i64 * CHUNK_US;
+                next_play_at = next_play_at.clamp(last_poll + queued_us, now + queued_us);
+                let mut remaining = available;
+                while remaining != 0 {
+                    let filled = transfer.push_with(|target| {
+                        let count = target.len().min(remaining);
+                        for chunk in target[..count].as_chunks_mut::<CHUNK>().0 {
+                            pcm::render(chunk, next_play_at);
+                            next_play_at += CHUNK_US;
+                            // Sample one descriptor per report after volume and mute.
+                            if measure_peak {
+                                output_peak = chunk
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+                                    .max()
+                                    .unwrap_or(0);
+                                measure_peak = false;
+                            }
+                        }
+                        count
+                    });
+                    if filled == 0 {
+                        break;
+                    }
+                    // The HAL exposes one contiguous slice at a time.
+                    remaining -= filled;
+                    submitted += filled;
                 }
-            });
-            Timer::after_millis(2).await;
+            }
+            last_poll = now;
+            Timer::after_millis(1).await;
         }
         amplifier.set_low();
         (tx, buffer) = transfer.stop();

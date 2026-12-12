@@ -1,106 +1,118 @@
-import { CameraPreview } from "camera-preview.slint";
-
-component DemoButton inherits Rectangle {
+component TransportButton inherits Rectangle {
+    in property <bool> enabled: false;
+    in property <bool> primary: false;
+    in property <image> icon;
     in property <string> label;
-    callback clicked();
-    min-width: 150px;
-    height: 100px;
-    border-radius: 20px;
-    background: touch.pressed ? #136c65 : #27566a;
+    callback activated();
 
-    Text {
-        text: root.label;
-        color: #f2f7ff;
-        font-size: 30px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    accessible-role: button;
+    accessible-label: root.label;
+    width: root.primary ? 168px : 112px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: !root.enabled ? #202a39 :
+        root.primary ? (touch.pressed ? #8fddd0 : #68cdbd) :
+        (touch.pressed ? #384759 : #273344);
+
+    Image {
+        width: root.primary ? 64px : 48px;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: !root.enabled ? #758197 : root.primary ? #101e27 : #ecf4ff;
     }
+
     touch := TouchArea {
-        clicked => { root.clicked(); }
+        enabled: root.enabled;
+        clicked => { root.activated(); }
     }
 }
 
-export component DemoScreen inherits Window {
-    in property <bool> show-preview: true;
-    in property <image> camera-frame;
-    in property <bool> camera-ready;
-    in property <bool> camera-overlay;
-    out property <int> camera-x: preview.preview-x;
-    out property <int> camera-y: preview.preview-y;
-    out property <int> count: 0;
-    width: 720px;
-    height: 1280px;
-    background: #0d1727;
+export component PlayerScreen inherits Window {
+    in property <bool> playing: false;
+    in property <bool> can-toggle: false;
+    in property <bool> can-previous: false;
+    in property <bool> can-next: false;
+    in property <string> status: "Waiting for Music Assistant";
+    callback toggle-playback();
+    callback previous-track();
+    callback next-track();
 
-    VerticalLayout {
-        padding: 48px;
-        spacing: 24px;
-        alignment: center;
+    width: 1280px;
+    height: 720px;
+    background: #101722;
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 720px;
+        height: 576px;
+        border-radius: 44px;
+        background: #172231;
+        border-width: 2px;
+        border-color: #27364a;
 
         Text {
-            text: "ESP32-P4";
-            color: #59eed0;
-            font-size: 28px;
-            font-weight: 700;
-        }
-        Text {
-            text: "Slint demo";
-            color: #f2f7ff;
-            font-size: 76px;
-            font-weight: 700;
-        }
-        Rectangle {
-            height: 160px;
-            background: #1a2b43;
-            border-radius: 24px;
-            VerticalLayout {
-                padding: 28px;
-                alignment: center;
-                spacing: 8px;
-                Text {
-                    text: "MIPI DSI DISPLAY";
-                    color: #a7bcd3;
-                    font-size: 24px;
-                }
-                Text {
-                    text: "720 x 1280  /  RGB565";
-                    color: #f2f7ff;
-                    font-size: 38px;
-                }
-            }
-        }
-        preview := CameraPreview {
-            visible: root.show-preview;
-            height: root.show-preview ? 360px : 0px;
-            camera-ready: root.camera-ready;
-            camera-overlay: root.camera-overlay;
-            camera-frame: root.camera-frame;
-        }
-        Text {
-            text: "Count: " + root.count;
-            color: #f2f7ff;
-            font-size: 52px;
+            x: 30px;
+            y: 46px;
+            width: parent.width - 60px;
+            height: 62px;
+            text: "Music Assistant";
             horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 47px;
+            font-weight: 700;
+            color: #edf5ff;
         }
-        HorizontalLayout {
-            spacing: 16px;
-            DemoButton {
-                label: "−";
-                clicked => { root.count -= 1; }
-            }
-            DemoButton {
-                label: "Reset";
-                clicked => { root.count = 0; }
-            }
-            DemoButton {
-                label: "+";
-                clicked => { root.count += 1; }
-            }
+
+        Text {
+            x: 30px;
+            y: 119px;
+            width: parent.width - 60px;
+            height: 42px;
+            text: root.status;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 28px;
+            color: #9eb0c6;
         }
-        Rectangle {
-            height: 10px;
-            border-radius: 5px;
-            background: #59eed0;
+
+        for bar[index] in [22, 64, 122, 64, 22] : Rectangle {
+            x: (parent.width - 172px) / 2 + index * 38px;
+            y: 258px - self.height / 2;
+            width: 20px;
+            height: bar * 1px;
+            border-radius: 10px;
+            background: root.playing ? #68cdbd : #50677c;
+        }
+
+        TransportButton {
+            x: 90px;
+            y: 396px;
+            enabled: root.can-previous;
+            label: "Previous track";
+            icon: @image-url("icons/previous.png");
+            activated => { root.previous-track(); }
+        }
+
+        TransportButton {
+            x: (parent.width - self.width) / 2;
+            y: 368px;
+            primary: true;
+            enabled: root.can-toggle;
+            label: root.playing ? "Pause" : "Play";
+            icon: root.playing ? @image-url("icons/pause.png") : @image-url("icons/play.png");
+            activated => { root.toggle-playback(); }
+        }
+
+        TransportButton {
+            x: parent.width - self.width - 90px;
+            y: 396px;
+            enabled: root.can-next;
+            label: "Next track";
+            icon: @image-url("icons/next.png");
+            activated => { root.next-track(); }
         }
     }
 }

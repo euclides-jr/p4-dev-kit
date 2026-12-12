@@ -1,5 +1,5 @@
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
-use embassy_time::Timer;
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
     Async, Blocking,
     i2c::master::{Error, I2c},
@@ -8,6 +8,9 @@ use esp_hal::{
 pub struct Gt911(u8);
 
 pub static EVENTS: Channel<CriticalSectionRawMutex, Sample, 16> = Channel::new();
+
+const BACKLIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEVICE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
@@ -82,65 +85,94 @@ impl Gt911 {
 #[embassy_executor::task]
 pub async fn run(mut touch: Option<Gt911>, i2c: I2c<'static, Blocking>, mut backlight_setup: bool) {
     let mut i2c = i2c.into_async();
-    let mut backlight_ready = false;
+    let mut backlight_on = None;
+    let mut idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
+    let mut backlight_retry_at = Instant::now();
+    let mut touch_retry_at = Instant::now();
+    let mut wake_gesture = false;
     let mut last = Sample::Released;
     let mut previous_error = None;
-    let mut retry_at = embassy_time::Instant::now();
     loop {
-        if embassy_time::Instant::now() >= retry_at {
-            if !backlight_ready {
-                let result = async {
-                    if !backlight_setup {
-                        i2c.write_async(0x45, &[0x95, 0x11]).await?;
-                        i2c.write_async(0x45, &[0x95, 0x17]).await?;
-                        i2c.write_async(0x45, &[0x96, 0x00]).await?;
-                        backlight_setup = true;
-                        Timer::after_millis(100).await;
+        if touch.is_none() && Instant::now() >= touch_retry_at {
+            touch = Gt911::detect_async(&mut i2c).await;
+            if touch.is_some() {
+                idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
+                esp_println::println!("GT911 touchscreen detected after retry");
+            }
+            touch_retry_at = Instant::now() + DEVICE_RETRY_DELAY;
+        }
+
+        if let Some(device) = &touch {
+            match device.poll(&mut i2c).await {
+                Ok(sample) => {
+                    if previous_error.take().is_some() && backlight_on == Some(true) {
+                        idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
                     }
-                    i2c.write_async(0x45, &[0x96, 0xff]).await
+                    if sample != Sample::Unchanged && sample != last {
+                        idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
+                        if backlight_on != Some(true) && matches!(sample, Sample::Pressed { .. }) {
+                            wake_gesture = true;
+                        }
+                        if !wake_gesture {
+                            EVENTS.send(sample).await;
+                        }
+                        if sample == Sample::Released {
+                            wake_gesture = false;
+                        }
+                        last = sample;
+                    }
                 }
-                .await;
-                match result {
-                    Ok(()) => {
-                        backlight_ready = true;
+                Err(error) => {
+                    if previous_error != Some(error) {
+                        esp_println::println!("GT911 polling failed: {error:?}");
+                        previous_error = Some(error);
+                    }
+                    if last != Sample::Released && !wake_gesture {
+                        EVENTS.send(Sample::Released).await;
+                        last = Sample::Released;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let should_light = backlight_on.is_none()
+            || touch.is_none()
+            || (backlight_on == Some(true) && previous_error.is_some())
+            || last != Sample::Released
+            || now < idle_deadline;
+        if backlight_on != Some(should_light) && now >= backlight_retry_at {
+            let result = async {
+                if !backlight_setup {
+                    i2c.write_async(0x45, &[0x95, 0x11]).await?;
+                    i2c.write_async(0x45, &[0x95, 0x17]).await?;
+                    i2c.write_async(0x45, &[0x96, 0x00]).await?;
+                    backlight_setup = true;
+                    Timer::after_millis(100).await;
+                }
+                let brightness = if should_light { 0xff } else { 0x00 };
+                i2c.write_async(0x45, &[0x96, brightness]).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    if backlight_on.is_none() {
+                        idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
+                    }
+                    backlight_on = Some(should_light);
+                    if should_light {
                         esp_println::println!("Backlight enabled");
+                    } else {
+                        esp_println::println!("Backlight disabled after touch inactivity");
                     }
-                    Err(error) => {
-                        esp_println::println!("Backlight enable failed: {error:?}");
-                    }
                 }
-            }
-            if touch.is_none() {
-                touch = Gt911::detect_async(&mut i2c).await;
-                if touch.is_some() {
-                    esp_println::println!("GT911 touchscreen detected after retry");
-                }
-            }
-            retry_at = embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
-        }
-        let Some(device) = &touch else {
-            Timer::after_millis(100).await;
-            continue;
-        };
-        match device.poll(&mut i2c).await {
-            Ok(sample) => {
-                previous_error = None;
-                if sample != Sample::Unchanged && sample != last {
-                    EVENTS.send(sample).await;
-                    last = sample;
-                }
-            }
-            Err(error) => {
-                if previous_error != Some(error) {
-                    esp_println::println!("GT911 polling failed: {error:?}");
-                    previous_error = Some(error);
-                }
-                if last != Sample::Released {
-                    EVENTS.send(Sample::Released).await;
-                    last = Sample::Released;
+                Err(error) => {
+                    esp_println::println!("Backlight update failed: {error:?}");
+                    backlight_retry_at = Instant::now() + DEVICE_RETRY_DELAY;
                 }
             }
         }
-        Timer::after_millis(8).await;
+
+        Timer::after_millis(if touch.is_some() { 8 } else { 100 }).await;
     }
 }

@@ -1,10 +1,19 @@
-//! Fixed-address transport bring-up for the Sendspin client.
+//! Fixed-address transport for the Sendspin client.
 #[path = "sendspin/clock.rs"]
 mod clock;
+#[path = "sendspin/controller.rs"]
+pub(crate) mod controller;
+#[path = "sendspin/framing.rs"]
+mod framing;
 #[path = "sendspin/noise.rs"]
 mod noise;
 #[path = "sendspin/pcm.rs"]
 pub(crate) mod pcm;
+#[path = "sendspin/playback.rs"]
+mod playback;
+pub(crate) use playback::SAMPLE_RATE;
+#[path = "sendspin/timebase.rs"]
+mod timebase;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core::fmt::Write;
@@ -33,7 +42,6 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
     let Some(buffers) = pcm::take_buffers() else {
         return;
     };
-    let mut tx = [0; 512];
     stack.wait_config_up().await;
     let Some(identity) = noise::identity() else {
         esp_println::println!(
@@ -41,33 +49,43 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
         );
         return;
     };
-    // Retain Music Assistant's last volume across transport/session failures.
-    let mut volume = 25u8;
+    // Retain Music Assistant's volume and mute across transport/session failures.
+    let mut settings = (25u8, false);
     loop {
         stack.wait_config_up().await;
         {
-            let mut socket = TcpSocket::new(stack, &mut *buffers.tcp_rx, &mut tx);
+            let mut socket = TcpSocket::new(stack, &mut *buffers.tcp_rx, &mut *buffers.tcp_tx);
             socket.set_nagle_enabled(false);
             let mut nonce = [0; 16];
             esp_hal::rng::Rng::new().read(&mut nonce);
             let handshake = async {
                 upgrade(&mut socket, address, nonce).await?;
-                noise::handshake(&mut socket, &identity).await
+                noise::handshake(&mut socket, &identity, buffers.frame, buffers.plaintext).await
             };
             match with_timeout(Duration::from_secs(10), handshake).await {
                 Ok(Ok((transport, legacy))) => {
-                    if let Err(reason) = noise::run_session(
+                    controller::set_connected(true);
+                    let session = noise::run_session(
                         &mut socket,
                         transport,
                         legacy,
                         buffers.frame,
                         buffers.plaintext,
-                        &mut volume,
+                        buffers.tx_frame,
+                        &mut settings,
                     )
-                    .await
-                    {
-                        esp_println::println!("Sendspin session ended: {}", reason);
-                        pcm::reset();
+                    .await;
+                    controller::set_connected(false);
+                    pcm::reset();
+                    if let Err(reason) = session {
+                        esp_println::println!(
+                            "Sendspin session ended: {reason}, TCP state={:?}, RX={} bytes, TX={} bytes",
+                            socket.state(),
+                            socket.recv_queue(),
+                            socket.send_queue()
+                        );
+                        socket.abort();
+                        let _ = with_timeout(Duration::from_millis(250), socket.flush()).await;
                     }
                 }
                 Ok(Err(reason)) => esp_println::println!("Sendspin probe failed: {}", reason),

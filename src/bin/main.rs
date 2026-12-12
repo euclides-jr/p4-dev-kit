@@ -22,17 +22,11 @@ mod usb_host;
 #[path = "../uvc.rs"]
 mod uvc;
 
-#[path = "../jpeg_hw.rs"]
-mod jpeg_hw;
-
 #[path = "../perf.rs"]
 mod perf;
 
 #[path = "../audio.rs"]
 mod audio;
-
-#[path = "../preview.rs"]
-mod preview;
 
 #[path = "../app.rs"]
 mod app;

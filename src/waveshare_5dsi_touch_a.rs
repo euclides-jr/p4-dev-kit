@@ -18,7 +18,7 @@ use esp_hal::{
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1280;
 pub const FRAMEBUFFER_BYTES: usize = WIDTH * HEIGHT * 2;
-pub const LANE_BIT_RATE_MBPS: f32 = 700.0;
+pub const LANE_BIT_RATE_MBPS: f32 = 600.0;
 
 /// RGB565 framebuffer aligned for the ESP32-P4 MIPI DSI VDMA engine.
 #[repr(C, align(128))]
@@ -26,8 +26,8 @@ pub struct Framebuffer(pub [u8; FRAMEBUFFER_BYTES]);
 
 pub const DPI_CONFIG: DpiConfig = DpiConfig {
     virtual_channel: 0,
-    // Match the working Waveshare HX8394 C driver configuration.
-    pixel_clock_mhz: 58.0,
+    // An exact divide-by-five from PLL_F240M leaves more PSRAM scanout margin.
+    pixel_clock_mhz: 48.0,
     dpi_clk_src: DpiClockSource::PllF240m,
     in_color_format: ColorFormat::Rgb565,
     out_color_format: ColorFormat::Rgb565,

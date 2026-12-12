@@ -4290,7 +4290,6 @@ dependencies = [
  "slint-build",
  "snow",
  "static_cell",
- "zune-jpeg",
 ]
 
 [[package]]

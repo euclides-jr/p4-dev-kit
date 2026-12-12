@@ -3,9 +3,9 @@ extern crate alloc;
 use self::alloc::boxed::Box;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use core::fmt::Write;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_net::tcp::TcpSocket;
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::rng::Rng;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use snow::{
     types::{Cipher, Dh, Hash, Random},
 };
 
-use super::pcm;
+use super::{controller, pcm};
 
 const SUITE: &str = "25519_ChaChaPoly_SHA256";
 const SENTINEL_ID: &str = "GFsV9tLaSQm9HcFWpKsgYQOr7wFTvNUtkmFwuVz3zoo";
@@ -115,6 +115,8 @@ struct Activation<'a> {
 pub(super) async fn handshake(
     socket: &mut TcpSocket<'_>,
     identity: &Keypair,
+    frame: &mut [u8],
+    plaintext: &mut [u8],
 ) -> Result<(TransportState, bool), &'static str> {
     let mut client_id = [0; 43];
     URL_SAFE_NO_PAD
@@ -157,8 +159,9 @@ pub(super) async fn handshake(
         .and_then(|builder| builder.psk(2, &SENTINEL))
         .and_then(Builder::build_responder)
         .map_err(|_| "Noise setup")?;
-    let mut frame = [0; 1024];
-    let len = receive(socket, 1, &mut frame).await?;
+    let frame = &mut frame[..1024];
+    let plaintext = &mut plaintext[..1024];
+    let len = receive(socket, 1, frame).await?;
     let handshake: Envelope<'_, Handshake<'_>> =
         serde_json::from_slice(&frame[..len]).map_err(|_| "invalid noise/handshake JSON")?;
     if handshake.kind != "noise/handshake" {
@@ -168,9 +171,8 @@ pub(super) async fn handshake(
     let len = URL_SAFE_NO_PAD
         .decode_slice(handshake.payload.data, &mut ciphertext)
         .map_err(|_| "invalid Noise handshake encoding")?;
-    let mut plaintext = [0; 1024];
     let len = noise
-        .read_message(&ciphertext[..len], &mut plaintext)
+        .read_message(&ciphertext[..len], plaintext)
         .map_err(|_| "Noise handshake verification")?;
     let psk: Psk<'_> =
         serde_json::from_slice(&plaintext[..len]).map_err(|_| "invalid PSK descriptor JSON")?;
@@ -204,9 +206,9 @@ pub(super) async fn handshake(
     let mut transport = noise
         .into_transport_mode()
         .map_err(|_| "Noise transport setup")?;
-    let len = receive(socket, 2, &mut frame).await?;
+    let len = receive(socket, 2, frame).await?;
     let len = transport
-        .read_message(&frame[..len], &mut plaintext)
+        .read_message(&frame[..len], plaintext)
         .map_err(|_| "Noise transport verification")?;
     let hello: MessageType<'_> = decode_json(&plaintext[..len])?;
     if hello.kind != "server/hello" {
@@ -214,7 +216,7 @@ pub(super) async fn handshake(
     }
     esp_println::println!("Sendspin Noise handshake verified");
 
-    use crate::audio::SAMPLE_RATE;
+    use super::SAMPLE_RATE;
     // Music Assistant 2.10.5 uses the list form and omits the PSK category.
     let pair_methods = if legacy_pair_methods {
         serde_json::json!([{ "method": "pairing_psk" }])
@@ -225,7 +227,7 @@ pub(super) async fn handshake(
         "type": "client/hello",
         "payload": {
             "name": "ESP32-P4",
-            "supported_roles": ["player@v1"],
+            "supported_roles": ["player@v1", "controller@v1"],
             "player@v1_support": {
                 "supported_formats": [{
                     "codec": "pcm",
@@ -233,7 +235,7 @@ pub(super) async fn handshake(
                     "sample_rate": SAMPLE_RATE,
                     "bit_depth": 16
                 }],
-                "buffer_capacity": pcm::CAPACITY
+                "buffer_capacity": pcm::ADVERTISED_CAPACITY
             },
             "supported_pair_methods": pair_methods,
             "unpaired_access": { "enabled": true }
@@ -243,7 +245,7 @@ pub(super) async fn handshake(
         hello["payload"]["player@v1_support"]["supported_commands"] =
             serde_json::json!(["volume", "mute"]);
     }
-    send_json(socket, &mut transport, &hello, &mut plaintext, &mut frame).await?;
+    send_json(socket, &mut transport, &hello, plaintext, frame).await?;
 
     Ok((transport, legacy_pair_methods))
 }
@@ -254,17 +256,26 @@ pub(super) async fn run_session(
     legacy: bool,
     frame: &mut [u8],
     plaintext: &mut [u8],
-    saved_volume: &mut u8,
+    tx_frame: &mut [u8],
+    settings: &mut (u8, bool),
 ) -> Result<(), &'static str> {
     let mut ready = false;
-    let mut state_sent = false;
     let mut streaming = false;
     let mut chunks = 0u32;
-    let mut volume = *saved_volume;
-    let mut muted = false;
+    let (mut volume, mut muted) = *settings;
+    pcm::set_volume(volume, muted);
     let mut last_active = None;
+    let mut controller_active = false;
+    let mut pending_probe: Option<super::clock::Probe> = None;
+    let mut reader = super::framing::Reader::default();
+    let mut received_pcm_bytes = 0u64;
+    let mut receive_turn_started = Instant::now();
+    let mut receive_turn_chunks = 0u8;
+    let mut decrypt_max_us = 0u64;
+    let mut decrypt_total_us = 0u64;
     let mut next_probe = Instant::now();
-    let mut outstanding = None;
+    let mut next_control_poll = next_probe;
+    let mut receive_deadline = next_probe + Duration::from_secs(30);
     let mut clock = super::clock::ClockFilter::default();
     let mut burst_start = next_probe;
     let mut burst_sent = 0u8;
@@ -276,36 +287,85 @@ pub(super) async fn run_session(
         &mut transport,
         legacy,
         false,
-        volume,
-        muted,
+        (volume, muted),
         plaintext,
-        frame,
+        tx_frame,
     )
     .await?;
     loop {
-        if last_active == Some(true)
-            && let Either::First(()) = select(Timer::at(next_probe), socket.wait_read_ready()).await
-        {
+        // Keep room for a required reply even after an optional send. The TCP
+        // stack can only free TX space while this task owns the socket.
+        let can_send_control =
+            socket.send_capacity() - socket.send_queue() >= 2 * (tx_frame.len() + 8);
+        let probe_due = async {
+            if last_active == Some(true) {
+                Timer::at(next_probe).await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+        // A read consumes bytes only when it returns Ready. Partial WebSocket
+        // frames remain in the reader while control messages or probes are sent.
+        // Core 0 collects touchscreen requests on its own timer. Core 1
+        // can queue a tap without waking the network executor from the UI.
+        let control_due = async {
+            if controller_active {
+                Timer::at(next_control_poll).await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+        let received = select3(
+            probe_due,
+            control_due,
+            with_deadline(receive_deadline, socket.read(reader.target(frame)?)),
+        )
+        .await;
+        if let Either3::First(()) = received {
+            pending_probe = None; // The previous request reached its deadline, or completed.
             if !socket.may_recv() {
                 return Err("server closed TCP");
             }
-            if burst_sent == 8 {
+            let period = if clock.samples < 10 { 1 } else { 8 };
+            if burst_sent == 8
+                || (burst_sent != 0 && Instant::now() >= burst_start + Duration::from_secs(period))
+            {
                 if let Some((sample, arrived)) = best.take() {
+                    if !ready {
+                        esp_println::println!(
+                            "Sendspin clock sample {}, uncertainty {} us",
+                            clock.samples + 1,
+                            sample.uncertainty
+                        );
+                    }
+                    let anchor = arrived.saturating_add(sample.offset);
+                    let prior = clock.client_time(anchor);
                     clock.update(sample, arrived);
-                    let synchronized = clock.client_time(arrived + sample.offset).is_some();
-                    if !state_sent || (!ready && synchronized) {
+                    let transform = clock.transform();
+                    pcm::set_clock(transform);
+                    if let (Some(before), Some(after)) = (prior, clock.client_time(anchor)) {
+                        let step = after.saturating_sub(before);
+                        if step.unsigned_abs() > 1_000 {
+                            esp_println::println!(
+                                "Sendspin clock step={}us uncertainty={}us samples={}",
+                                step,
+                                sample.uncertainty,
+                                clock.samples
+                            );
+                        }
+                    }
+                    let synchronized = clock.client_time(anchor).is_some();
+                    if ready != synchronized {
                         send_player_state(
                             socket,
                             &mut transport,
                             legacy,
                             synchronized,
-                            volume,
-                            muted,
+                            (volume, muted),
                             plaintext,
-                            frame,
+                            tx_frame,
                         )
                         .await?;
-                        state_sent = true;
                         ready = synchronized;
                         if ready {
                             esp_println::println!(
@@ -318,14 +378,17 @@ pub(super) async fn run_session(
                 let period = if clock.samples < 10 { 1 } else { 8 };
                 next_probe = burst_start + Duration::from_secs(period);
                 burst_sent = 0;
-                outstanding = None;
+                continue;
+            }
+            if !can_send_control {
+                next_probe = Instant::now() + Duration::from_millis(50);
                 continue;
             }
             if burst_sent == 0 {
                 burst_start = Instant::now();
             }
             let sent = Instant::now().as_micros() as i64;
-            send_json(
+            let written_at = send_json_timed(
                 socket,
                 &mut transport,
                 &serde_json::json!({
@@ -333,54 +396,151 @@ pub(super) async fn run_session(
                     "payload": { "client_transmitted": sent }
                 }),
                 plaintext,
-                frame,
+                tx_frame,
             )
             .await?;
-            outstanding = Some(sent);
+            pending_probe = Some(super::clock::Probe {
+                echo: sent,
+                written_at,
+            });
             burst_sent += 1;
-            next_probe = Instant::now() + Duration::from_millis(250);
+            let remaining = (burst_start + Duration::from_secs(period))
+                .saturating_duration_since(Instant::now())
+                .as_micros();
+            next_probe = Instant::now()
+                + Duration::from_micros((remaining / u64::from(9 - burst_sent)).clamp(1, 250_000));
             continue;
         }
 
-        // Race the timer against read readiness only. Cancelling a partial frame
-        // read would discard bytes and desynchronize the WebSocket stream.
-        let len = with_timeout(Duration::from_secs(30), receive(socket, 2, frame))
-            .await
-            .map_err(|_| "Sendspin receive timed out")??;
+        let count = match received {
+            Either3::First(()) => unreachable!(),
+            Either3::Second(()) => {
+                next_control_poll = Instant::now() + Duration::from_millis(16);
+                if can_send_control
+                    && let Some(command) = controller::take_request()
+                    && controller::state().allows(command)
+                {
+                    send_json(
+                        socket,
+                        &mut transport,
+                        &serde_json::json!({
+                            "type": "client/command",
+                            "payload": { "controller": { "command": command.name() } }
+                        }),
+                        plaintext,
+                        tx_frame,
+                    )
+                    .await?;
+                    esp_println::println!("Sendspin control sent: {}", command.name());
+                }
+                continue;
+            }
+            Either3::Third(result) => result
+                .map_err(|_| "Sendspin receive timed out")?
+                .map_err(|_| "WebSocket read")?,
+        };
+        if count == 0 {
+            return Err("server closed TCP");
+        }
+        receive_deadline = Instant::now() + Duration::from_secs(30);
+        let Some(message) = reader.advance(count, frame.len())? else {
+            continue;
+        };
+        let len = message.len;
+        let wire_received = Instant::now().as_micros() as i64;
+        match message.opcode {
+            8 => {
+                if len >= 2 {
+                    esp_println::println!(
+                        "Sendspin WebSocket close code={}",
+                        u16::from_be_bytes([frame[0], frame[1]])
+                    );
+                }
+                let _ = send_frame(socket, 8, &mut frame[..len]).await;
+                return Err("server closed WebSocket");
+            }
+            9 => {
+                send_frame(socket, 10, &mut frame[..len]).await?;
+                continue;
+            }
+            10 => continue,
+            _ => {}
+        }
+        let decrypt_started = Instant::now();
         let len = transport
             .read_message(&frame[..len], plaintext)
             .map_err(|_| "decrypt Sendspin message")?;
-        let arrived = Instant::now().as_micros() as i64;
+        let decrypt_us = decrypt_started.elapsed().as_micros();
+        decrypt_max_us = decrypt_max_us.max(decrypt_us);
+        decrypt_total_us = decrypt_total_us.saturating_add(decrypt_us);
+        let arrived = wire_received;
         if let [4, timestamp @ ..] = &plaintext[..len] {
             let header = if legacy { 8 } else { 12 };
             if streaming && timestamp.len() >= header {
                 let timestamp_us = i64::from_be_bytes(timestamp[..8].try_into().unwrap());
-                if let Some(local) = clock.client_time(timestamp_us) {
-                    let payload = &mut plaintext[header + 1..len];
-                    if chunks == 0 {
-                        esp_println::println!(
-                            "Sendspin received first PCM chunk ({} bytes, {} us until playback)",
-                            payload.len(),
-                            local.saturating_sub(arrived)
-                        );
-                    }
-                    chunks = chunks.saturating_add(1);
-                    // Little-endian signed 16-bit PCM, with a conservative default volume.
-                    let gain = if muted {
-                        0
-                    } else {
-                        u32::from(volume).pow(2) as i32
-                    };
-                    for sample in payload.chunks_exact_mut(2) {
-                        let value = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
-                        sample.copy_from_slice(&((value * gain / 10_000) as i16).to_le_bytes());
-                    }
-                    if !pcm::push(payload, local) {
-                        return Err("PCM queue full or invalid PCM chunk");
-                    }
+                // Keep timestamped audio even before the first clock sample;
+                // rendering waits for a published transform instead of losing it.
+                let local = clock.client_time(timestamp_us).unwrap_or(arrived);
+                let payload = &plaintext[header + 1..len];
+                if chunks == 0 {
+                    esp_println::println!(
+                        "Sendspin received first PCM chunk ({} bytes, {} us until playback)",
+                        payload.len(),
+                        local.saturating_sub(arrived)
+                    );
+                }
+                chunks = chunks.saturating_add(1);
+                if payload.is_empty() || !payload.len().is_multiple_of(pcm::FRAME_BYTES) {
+                    return Err("invalid PCM chunk alignment");
+                }
+                received_pcm_bytes = received_pcm_bytes.saturating_add(payload.len() as u64);
+                if chunks.is_multiple_of(200) {
+                    let input_peak = payload
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+                        .max()
+                        .unwrap_or(0);
+                    let drift_ppm = clock
+                        .transform()
+                        .map_or(0, |c| (c.drift * 1_000_000.) as i64);
+                    esp_println::println!(
+                        "Sendspin rx chunks={chunks} pcm_bytes={received_pcm_bytes} server_us={timestamp_us} received_us={arrived} lead_us={} decrypt_us={decrypt_us} clock_samples={} drift_ppm={drift_ppm} tcp_rx_queued={} decrypt_max_us={decrypt_max_us} decrypt_total_us={decrypt_total_us} input_peak16={input_peak}",
+                        local.saturating_sub(arrived),
+                        clock.samples,
+                        socket.recv_queue()
+                    );
+                    decrypt_max_us = 0;
+                    decrypt_total_us = 0;
+                }
+                // Before synchronization, rendering cannot free a full queue.
+                // Keep reading so that clock replies can still reach the filter.
+                if !pcm::push(payload, timestamp_us) && ready {
+                    with_timeout(Duration::from_secs(15), async {
+                        loop {
+                            Timer::after_millis(2).await;
+                            if pcm::push(payload, timestamp_us) {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|_| "PCM consumer stalled for 15 seconds")?;
                 }
             }
-            embassy_futures::yield_now().await;
+            receive_turn_chunks += 1;
+            // Catch up with already-buffered PCM before giving the UI another
+            // turn. Bound uninterrupted work to two messages / about 20 ms;
+            // the radio/network runner must also get regular executor turns.
+            if socket.recv_queue() == 0
+                || receive_turn_chunks >= 2
+                || receive_turn_started.elapsed() >= Duration::from_millis(20)
+            {
+                embassy_futures::yield_now().await;
+                receive_turn_started = Instant::now();
+                receive_turn_chunks = 0;
+            }
             continue;
         }
         let Some((&0, json)) = plaintext[..len].split_first() else {
@@ -391,6 +551,13 @@ pub(super) async fn run_session(
         match message.kind {
             "server/activate" => {
                 let activation: Envelope<'_, Activation<'_>> = decode_json(&plaintext[..len])?;
+                if let Some(roles) = activation.payload.active_roles.as_ref() {
+                    let active = roles.contains(&"controller@v1");
+                    if active != controller_active {
+                        controller_active = active;
+                        controller::set_supported(&[]);
+                    }
+                }
                 let active = activation
                     .payload
                     .active_roles
@@ -399,30 +566,51 @@ pub(super) async fn run_session(
                     });
                 if last_active != Some(active) {
                     last_active = Some(active);
-                    ready = false;
-                    state_sent = false;
                     streaming = false;
                     pcm::reset();
-                    outstanding = None;
                     clock = super::clock::ClockFilter::default();
+                    pending_probe = None;
                     burst_sent = 0;
                     best = None;
                     next_probe = Instant::now();
+                    if ready {
+                        ready = false;
+                        send_player_state(
+                            socket,
+                            &mut transport,
+                            legacy,
+                            false,
+                            (volume, muted),
+                            plaintext,
+                            tx_frame,
+                        )
+                        .await?;
+                    }
                     if active {
                         esp_println::println!(
-                            "Sendspin server activated the 96 kHz stereo PCM player role"
+                            "Sendspin server activated the 48 kHz stereo PCM player role"
                         );
                     } else {
                         esp_println::println!("Sendspin connected, waiting for player activation");
                     }
                 }
             }
+            "group/update" => {
+                let group: Envelope<'_, GroupState<'_>> = decode_json(&plaintext[..len])?;
+                controller::set_playing(group.payload.playback_state == "playing");
+            }
+            "server/state" if controller_active => {
+                let state: Envelope<'_, ServerState<'_>> = decode_json(&plaintext[..len])?;
+                if let Some(state) = state.payload.controller {
+                    controller::set_supported(&state.supported_commands);
+                }
+            }
             "server/time" => {
                 let reply: Envelope<'_, super::clock::TimeReply> = decode_json(&plaintext[..len])?;
-                if let Some(sent) = outstanding
-                    && let Some(sample) = reply.payload.measure(sent, arrived)
+                if let Some(probe) = pending_probe
+                    && let Some(sample) = reply.payload.measure(probe, arrived)
                 {
-                    outstanding = None;
+                    pending_probe = None;
                     if best
                         .as_ref()
                         .is_none_or(|(prior, _)| sample.uncertainty < prior.uncertainty)
@@ -435,15 +623,16 @@ pub(super) async fn run_session(
             "stream/start" => {
                 let start: Envelope<'_, StartPayload<'_>> = decode_json(&plaintext[..len])?;
                 if let Some(player) = start.payload.player {
-                    pcm::reset();
                     chunks = 0;
+                    received_pcm_bytes = 0;
                     streaming = last_active == Some(true)
                         && player.codec == "pcm"
                         && player.channels == 2
-                        && player.sample_rate == crate::audio::SAMPLE_RATE
+                        && player.sample_rate == super::SAMPLE_RATE
                         && player.bit_depth == 16;
+                    pcm::clear();
                     if streaming {
-                        esp_println::println!("Sendspin received 96 kHz stereo PCM stream/start");
+                        esp_println::println!("Sendspin received 48 kHz stereo PCM stream/start");
                     } else {
                         esp_println::println!("Sendspin rejected unsupported stream/start");
                     }
@@ -458,36 +647,51 @@ pub(super) async fn run_session(
                     .is_none_or(|roles| roles.contains(&"player") || roles.contains(&"player@v1"))
                 {
                     if message.kind == "stream/clear" {
-                        pcm::reset();
+                        if let Some(timestamp) =
+                            control.payload.player.and_then(|p| p.from_timestamp)
+                        {
+                            pcm::cut(timestamp);
+                        } else {
+                            pcm::clear();
+                        }
                     } else {
                         streaming = false;
-                        pcm::end();
-                        esp_println::println!("Sendspin stream ended after {chunks} PCM chunks");
+                        let queued_ms = pcm::status().len * 1000
+                            / (super::SAMPLE_RATE as usize * pcm::FRAME_BYTES);
+                        // Pause ends the stream. Discard its send-ahead and stop DMA.
+                        pcm::clear();
+                        esp_println::println!(
+                            "Sendspin stream ended after {chunks} PCM chunks with {queued_ms} ms queued"
+                        );
                     }
                 }
             }
             "server/command" => {
-                let command: Envelope<'_, CommandPayload<'_>> = decode_json(&plaintext[..len])?;
+                let command: Envelope<'_, CommandPayload> = decode_json(&plaintext[..len])?;
                 if let Some(command) = command.payload.player {
-                    match (command.command, command.volume, command.mute) {
-                        ("volume", Some(next), _) if next <= 100 => {
-                            volume = next;
-                            // Save before acknowledging: a failed send must not
-                            // discard a volume command already received.
-                            *saved_volume = next;
-                        }
-                        ("mute", _, Some(next)) => muted = next,
-                        _ => continue,
+                    let mut changed = false;
+                    if let Some(next) = command.volume.filter(|v| *v <= 100) {
+                        volume = next;
+                        changed = true;
                     }
+                    if let Some(next) = command.mute {
+                        muted = next;
+                        changed = true;
+                    }
+                    if !changed {
+                        continue;
+                    }
+                    *settings = (volume, muted);
+                    pcm::set_volume(volume, muted);
+                    esp_println::println!("Sendspin output volume: {}%, muted={}", volume, muted);
                     send_player_state(
                         socket,
                         &mut transport,
                         legacy,
                         ready,
-                        volume,
-                        muted,
+                        (volume, muted),
                         plaintext,
-                        frame,
+                        tx_frame,
                     )
                     .await?;
                 }
@@ -495,6 +699,23 @@ pub(super) async fn run_session(
             _ => {}
         }
     }
+}
+
+#[derive(Deserialize)]
+struct GroupState<'a> {
+    playback_state: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ControllerState<'a> {
+    #[serde(borrow)]
+    supported_commands: self::alloc::vec::Vec<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ServerState<'a> {
+    #[serde(borrow)]
+    controller: Option<ControllerState<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -512,22 +733,26 @@ struct StartPayload<'a> {
 }
 
 #[derive(Deserialize)]
-struct StreamRoles<'a> {
-    #[serde(borrow)]
-    roles: Option<self::alloc::vec::Vec<&'a str>>,
+struct ClearPlayer {
+    from_timestamp: Option<i64>,
 }
 
 #[derive(Deserialize)]
-struct PlayerCommand<'a> {
-    command: &'a str,
+struct StreamRoles<'a> {
+    #[serde(borrow)]
+    roles: Option<self::alloc::vec::Vec<&'a str>>,
+    player: Option<ClearPlayer>,
+}
+
+#[derive(Deserialize)]
+struct PlayerCommand {
     volume: Option<u8>,
     mute: Option<bool>,
 }
 
 #[derive(Deserialize)]
-struct CommandPayload<'a> {
-    #[serde(borrow)]
-    player: Option<PlayerCommand<'a>>,
+struct CommandPayload {
+    player: Option<PlayerCommand>,
 }
 
 async fn send_player_state(
@@ -535,15 +760,15 @@ async fn send_player_state(
     transport: &mut TransportState,
     legacy: bool,
     available: bool,
-    volume: u8,
-    muted: bool,
+    volume_and_mute: (u8, bool),
     plaintext: &mut [u8],
     frame: &mut [u8],
 ) -> Result<(), &'static str> {
+    let (volume, muted) = volume_and_mute;
     let mut player = serde_json::json!({
         "static_delay_ms": 0,
-        "required_lead_time_ms": 900,
-        "min_buffer_ms": 750,
+        "required_lead_time_ms": 500,
+        "min_buffer_ms": 400,
         "volume": volume,
         "muted": muted,
     });
@@ -564,6 +789,18 @@ async fn send_json(
     plaintext: &mut [u8],
     frame: &mut [u8],
 ) -> Result<(), &'static str> {
+    send_json_timed(socket, transport, message, plaintext, frame)
+        .await
+        .map(|_| ())
+}
+
+async fn send_json_timed(
+    socket: &mut TcpSocket<'_>,
+    transport: &mut TransportState,
+    message: &serde_json::Value,
+    plaintext: &mut [u8],
+    frame: &mut [u8],
+) -> Result<i64, &'static str> {
     let json = serde_json::to_vec(message).map_err(|_| "serialize Sendspin JSON")?;
     let len = json.len() + 1;
     plaintext[0] = 0;
@@ -576,7 +813,7 @@ async fn send_json(
         .map_err(|_| "encrypt Sendspin JSON")?;
     with_timeout(
         Duration::from_secs(5),
-        send_frame(socket, 2, &mut frame[..len]),
+        send_frame_timed(socket, 2, &mut frame[..len]),
     )
     .await
     .map_err(|_| "Sendspin send timed out")?
@@ -594,6 +831,20 @@ async fn send_frame(
     opcode: u8,
     data: &mut [u8],
 ) -> Result<(), &'static str> {
+    with_timeout(
+        Duration::from_secs(5),
+        send_frame_timed(socket, opcode, data),
+    )
+    .await
+    .map_err(|_| "WebSocket send timed out")?
+    .map(|_| ())
+}
+
+async fn send_frame_timed(
+    socket: &mut TcpSocket<'_>,
+    opcode: u8,
+    data: &mut [u8],
+) -> Result<i64, &'static str> {
     let mut header = [0; 8];
     header[0] = 0x80 | opcode;
     let mask_offset = if data.len() < 126 {
@@ -609,6 +860,8 @@ async fn send_frame(
     for (index, byte) in data.iter_mut().enumerate() {
         *byte ^= mask[index % 4];
     }
+    socket.wait_write_ready().await;
+    let written_at = Instant::now().as_micros() as i64;
     socket
         .write_all(&header[..mask_offset + 4])
         .await
@@ -616,7 +869,8 @@ async fn send_frame(
     socket
         .write_all(data)
         .await
-        .map_err(|_| "WebSocket payload write")
+        .map_err(|_| "WebSocket payload write")?;
+    Ok(written_at)
 }
 
 async fn receive(

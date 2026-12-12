@@ -19,3 +19,8 @@ build-std = ["core"]
 [env]
 REMOTE_LOG_IP = "192.168.178.25"
 REMOTE_LOG_PORT = "5514"
+# Intercom satellite `p4-dev-kit` via the NanoPi's intercom-pcm-bridge:
+# microphone to its bind address, room audio from it on UDP 5516.
+MIC_STREAM_IP = "192.168.178.25"
+MIC_STREAM_PORT = "5521"
+SPEAKER_STREAM_SOURCE = "192.168.178.25"

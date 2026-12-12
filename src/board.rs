@@ -147,9 +147,13 @@ pub async fn run(spawner: Spawner) -> ! {
                     peripherals.FROM_CPU_INTR2,
                 ))
                 .start(esp_hal::interrupt::Priority::Priority1);
-            let (tx, amplifier) = audio.playback_parts();
+            let (tx, rx, amplifier) = audio.into_parts();
+            crate::mic::provide(rx);
+            let always_on = crate::audio::intercom_enabled();
             spawner.spawn(crate::audio::log_playback().expect("spawn audio logger once"));
-            audio_spawner.spawn(crate::audio::playback(tx, amplifier).expect("spawn audio once"));
+            audio_spawner.spawn(
+                crate::audio::playback(tx, amplifier, always_on).expect("spawn audio once"),
+            );
         } else {
             log::info!("Sendspin: unable to allocate playback buffers");
         }

@@ -46,6 +46,10 @@ mod crash;
 mod log_line;
 #[path = "../remote_log.rs"]
 mod remote_log;
+#[path = "../mic.rs"]
+mod mic;
+#[path = "../speaker.rs"]
+mod speaker;
 #[path = "../stack.rs"]
 mod stack;
 #[path = "../watchdog.rs"]

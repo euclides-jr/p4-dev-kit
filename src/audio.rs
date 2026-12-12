@@ -143,10 +143,32 @@ impl Audio {
 }
 
 impl Audio {
-    pub fn playback_parts(self) -> (I2sTx<'static, Blocking>, Output<'static>) {
-        (self.tx.into_blocking(), self.amplifier)
+    /// TX for playback, RX for the microphone, and the amplifier enable.
+    /// RX is clocked by TX (signal loopback), so it only captures while TX runs.
+    pub fn into_parts(
+        self,
+    ) -> (
+        I2sTx<'static, Blocking>,
+        I2sRx<'static, Blocking>,
+        Output<'static>,
+    ) {
+        (
+            self.tx.into_blocking(),
+            self.rx.into_blocking(),
+            self.amplifier,
+        )
     }
 }
+
+/// Keep I²S running without music, for the intercom: the microphone needs
+/// TX's clocks, and room audio is mixed into the output.
+pub fn intercom_enabled() -> bool {
+    option_env!("MIC_STREAM_IP").is_some() || option_env!("SPEAKER_STREAM_SOURCE").is_some()
+}
+
+/// Amplifier stays on this long after the last audible output, so short gaps
+/// between sentences or tracks do not click it on and off.
+const AMPLIFIER_HOLD_US: i64 = 3_000_000;
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 
@@ -210,7 +232,11 @@ pub async fn log_playback() {
 }
 
 #[embassy_executor::task]
-pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'static>) {
+pub async fn playback(
+    mut tx: I2sTx<'static, Blocking>,
+    mut amplifier: Output<'static>,
+    always_on: bool,
+) {
     use crate::sendspin::pcm;
     use embassy_time::Instant;
 
@@ -225,7 +251,10 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
         heartbeat.beat();
         let status = pcm::status();
         let now = Instant::now().as_micros() as i64;
-        if status.first_time.is_none_or(|first| first > now + 2_000) {
+        let music_due = |status: &pcm::Status, now: i64| {
+            status.first_time.is_some_and(|first| first <= now + 2_000)
+        };
+        if !always_on && !music_due(&status, now) {
             Timer::after_millis(1).await;
             continue;
         }
@@ -237,6 +266,7 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
         buffer.push_with(|target| {
             for chunk in target.as_chunks_mut::<CHUNK>().0 {
                 pcm::render(chunk, next_play_at);
+                crate::speaker::mix(chunk);
                 next_play_at += CHUNK_US;
             }
             target.len()
@@ -251,7 +281,12 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
                 continue;
             }
         };
-        amplifier.set_high();
+        // Without the intercom, I²S only runs for music. With it, I²S runs
+        // continuously and the amplifier follows audible output.
+        let mut audible_at = Instant::now().as_micros() as i64;
+        if !always_on {
+            amplifier.set_high();
+        }
         let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Started(esp_hal::system::Cpu::current()));
         let mut last_poll = Instant::now().as_micros() as i64;
         let mut max_poll_gap = 0;
@@ -268,6 +303,14 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
             }
             let now = Instant::now().as_micros() as i64;
             max_poll_gap = max_poll_gap.max(now - last_poll);
+            if always_on {
+                if music_due(&current, now) || crate::speaker::is_playing() {
+                    audible_at = now;
+                    amplifier.set_high();
+                } else if now - audible_at > AMPLIFIER_HOLD_US {
+                    amplifier.set_low();
+                }
+            }
             if transfer.is_done() {
                 let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Stopped {
                     queued: current.len,
@@ -282,13 +325,16 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
                 last_progress = now;
             }
             if now >= report_at {
-                let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Progress {
-                    submitted,
-                    peak: output_peak,
-                    queued: current.len,
-                    gain: current.gain,
-                    max_poll_gap,
-                });
+                // Idle intercom output is silence; do not log it every 5 s.
+                if current.first_time.is_some() || crate::speaker::is_playing() {
+                    let _ = PLAYBACK_EVENTS.try_send(PlaybackEvent::Progress {
+                        submitted,
+                        peak: output_peak,
+                        queued: current.len,
+                        gain: current.gain,
+                        max_poll_gap,
+                    });
+                }
                 report_at = now + 5_000_000;
                 submitted = 0;
                 output_peak = 0;
@@ -320,6 +366,7 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
                         let count = target.len().min(remaining);
                         for chunk in target[..count].as_chunks_mut::<CHUNK>().0 {
                             pcm::render(chunk, next_play_at);
+                            crate::speaker::mix(chunk);
                             next_play_at += CHUNK_US;
                             // Sample one descriptor per report after volume and mute.
                             if measure_peak {
@@ -346,7 +393,9 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
             last_poll = now;
             Timer::after_millis(1).await;
         }
-        amplifier.set_low();
+        if !always_on {
+            amplifier.set_low();
+        }
         (tx, buffer) = transfer.stop();
     }
 }

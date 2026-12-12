@@ -21,6 +21,11 @@ fn main() {
         "REMOTE_LOG_IP",
         "REMOTE_LOG_PORT",
         "ESP_LOG",
+        "MIC_STREAM_IP",
+        "MIC_STREAM_PORT",
+        "SPEAKER_STREAM_SOURCE",
+        "SPEAKER_STREAM_PORT",
+        "SPEAKER_STREAM_BUFFER_MS",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }

@@ -545,7 +545,8 @@ pub async fn run(
     let mac = hosted.restart(rx, &mut reset, password).await;
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
-    static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+    // DHCP, remote log, Sendspin, intercom mic and speaker, plus headroom.
+    static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
     let (mut transport, device) = channel::new(
         CHANNEL.init_with(channel::State::new),
         HardwareAddress::Ethernet(mac),
@@ -560,6 +561,9 @@ pub async fn run(
     );
     crate::remote_log::start(spawner, stack);
     crate::sendspin::start(spawner, stack);
+    // Intercom satellite audio, relayed by the NanoPi's PCM bridge.
+    crate::mic::start(spawner, stack);
+    crate::speaker::start(spawner, stack);
     join(join(network.run(), print_lease(stack)), async {
         loop {
             if let Err(error) = hosted.run_network(rx, &mut transport).await {

@@ -76,7 +76,9 @@ pub static AUDIO: Heartbeat = Heartbeat::new("audio", 2_000);
 pub static SENDSPIN: Heartbeat = Heartbeat::new("sendspin", 60_000);
 /// Sender loop, woken at least by its 10 s metrics ticker.
 pub static REMOTE_LOG: Heartbeat = Heartbeat::new("remote_log", 30_000);
-static HEARTBEATS: [&Heartbeat; 4] = [&DISPLAY, &AUDIO, &SENDSPIN, &REMOTE_LOG];
+/// Intercom microphone capture loop, which polls every 4 ms.
+pub static MIC: Heartbeat = Heartbeat::new("mic", 2_000);
+static HEARTBEATS: [&Heartbeat; 5] = [&DISPLAY, &AUDIO, &SENDSPIN, &REMOTE_LOG, &MIC];
 
 static WATCHDOG: Mutex<RefCell<Option<Wdt<TIMG1<'static>>>>> = Mutex::new(RefCell::new(None));
 static GRACE_UNTIL_MS: AtomicU32 = AtomicU32::new(0);

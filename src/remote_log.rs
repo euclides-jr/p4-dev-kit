@@ -165,6 +165,24 @@ fn metrics() {
     } else {
         0
     };
+    let (mic_sent, mic_dropped, mic_restarts) = crate::mic::diagnostics();
+    if let Some(speaker) = crate::speaker::diagnostics() {
+        let stats = speaker.stats;
+        enqueue(
+            log::Level::Info,
+            format_args!(
+                "metrics spk_packets={} spk_late={} spk_underruns={} spk_resets={} spk_level_frames={} spk_target_frames={} spk_max_gap_us={} spk_rejected={} mic_sent={mic_sent} mic_dropped={mic_dropped} mic_restarts={mic_restarts}",
+                stats.packets,
+                stats.late,
+                stats.underruns,
+                stats.resets,
+                speaker.level,
+                speaker.target,
+                speaker.max_gap_us,
+                speaker.rejected,
+            ),
+        );
+    }
     enqueue(
         log::Level::Info,
         format_args!(

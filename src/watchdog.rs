@@ -63,8 +63,13 @@ impl Heartbeat {
 
     fn stalled_ms(&self, now: u32) -> Option<u32> {
         let last = self.last_ms.load(Ordering::Relaxed);
-        let age = now.wrapping_sub(last);
-        (last != PAUSED && age > self.timeout_ms).then_some(age)
+        if last == PAUSED {
+            return None;
+        }
+        // An interrupt or the other core can update the heartbeat after the
+        // supervisor samples now. A signed delta also handles counter rollover.
+        let age = u32::try_from(now.wrapping_sub(last) as i32).ok()?;
+        (age > self.timeout_ms).then_some(age)
     }
 }
 

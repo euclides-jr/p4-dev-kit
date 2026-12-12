@@ -484,7 +484,7 @@ impl Decoder {
             core::hint::spin_loop();
         };
         if !ok {
-            esp_println::println!(
+            log::info!(
                 "USB camera: PPA preview error, PPA {:#x}, parameters {:#x}, engine state {:#x}, DMA TX {:#x}, RX {:#x}",
                 ppa.int_raw().read().bits(),
                 ppa.sr_param_err_st().read().bits(),
@@ -492,7 +492,7 @@ impl Decoder {
                 dma_read(PPA_TX + CH_INT_RAW),
                 dma_read(PPA_RX + CH_INT_RAW),
             );
-            esp_println::println!(
+            log::info!(
                 "USB camera: PPA DMA state TX {:#x} RX {:#x}, link TX {:#x} RX {:#x}",
                 dma_read(PPA_TX + CH_STATE),
                 dma_read(PPA_RX + CH_STATE),
@@ -619,7 +619,7 @@ impl Decoder {
             core::hint::spin_loop();
         };
         if !ok {
-            esp_println::println!(
+            log::info!(
                 "Slint PPA fill status: normal {:#x}, blend {:#x}, DMA {:#x}",
                 ppa.int_raw().read().bits(),
                 ppa.blend_st().read().bits(),
@@ -638,7 +638,7 @@ impl Decoder {
         let last = ((y + height - 1) * PANEL_WIDTH + x + width - 1) * 2;
         let expected = color.to_le_bytes();
         if ok && (frame[first..first + 2] != expected || frame[last..last + 2] != expected) {
-            esp_println::println!(
+            log::info!(
                 "Slint PPA RGB565 fill mismatch: expected {expected:?}, first {:?}, last {:?}",
                 &frame[first..first + 2],
                 &frame[last..last + 2],

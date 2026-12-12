@@ -34,7 +34,7 @@ impl Gt911 {
         i2c.write_read(self.0, &[0x81, 0x4e], &mut before)?;
         i2c.write(self.0, &[0x81, 0x4e, 0])?;
         i2c.write_read(self.0, &[0x81, 0x4e], &mut after)?;
-        esp_println::println!(
+        log::info!(
             "GT911 status before/after ACK: {:#04x} / {:#04x}",
             before[0],
             after[0]
@@ -97,7 +97,7 @@ pub async fn run(mut touch: Option<Gt911>, i2c: I2c<'static, Blocking>, mut back
             touch = Gt911::detect_async(&mut i2c).await;
             if touch.is_some() {
                 idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
-                esp_println::println!("GT911 touchscreen detected after retry");
+                log::info!("GT911 touchscreen detected after retry");
             }
             touch_retry_at = Instant::now() + DEVICE_RETRY_DELAY;
         }
@@ -124,7 +124,7 @@ pub async fn run(mut touch: Option<Gt911>, i2c: I2c<'static, Blocking>, mut back
                 }
                 Err(error) => {
                     if previous_error != Some(error) {
-                        esp_println::println!("GT911 polling failed: {error:?}");
+                        log::info!("GT911 polling failed: {error:?}");
                         previous_error = Some(error);
                     }
                     if last != Sample::Released && !wake_gesture {
@@ -161,13 +161,13 @@ pub async fn run(mut touch: Option<Gt911>, i2c: I2c<'static, Blocking>, mut back
                     }
                     backlight_on = Some(should_light);
                     if should_light {
-                        esp_println::println!("Backlight enabled");
+                        log::info!("Backlight enabled");
                     } else {
-                        esp_println::println!("Backlight disabled after touch inactivity");
+                        log::info!("Backlight disabled after touch inactivity");
                     }
                 }
                 Err(error) => {
-                    esp_println::println!("Backlight update failed: {error:?}");
+                    log::info!("Backlight update failed: {error:?}");
                     backlight_retry_at = Instant::now() + DEVICE_RETRY_DELAY;
                 }
             }

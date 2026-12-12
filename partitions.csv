@@ -1,0 +1,5 @@
+# Existing factory layout with a dedicated crash record sector.
+nvs, data, nvs, 0x9000, 0x6000,
+phy_init, data, phy, 0xf000, 0x1000,
+factory, app, factory, 0x10000, 0xfa0000,
+crashlog, data, 0x06, 0xfff000, 0x1000,

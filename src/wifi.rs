@@ -98,7 +98,7 @@ impl Hosted {
         }
         let padded = (len as usize).next_multiple_of(4);
         if padded > buffer.len() {
-            esp_println::println!("SDIO RX batch {len} exceeds buffer {}", buffer.len());
+            log::info!("SDIO RX batch {len} exceeds buffer {}", buffer.len());
             return Err(Error::Frame);
         }
         self.card
@@ -132,7 +132,7 @@ impl Hosted {
         )
         .await
         .map_err(|_| {
-            esp_println::println!("ESP-Hosted SDIO TX stalled");
+            log::info!("ESP-Hosted SDIO TX stalled");
             Error::Timeout
         })??;
         self.tx_buffers = (self.tx_buffers + 1) & TX_MASK;
@@ -157,7 +157,7 @@ impl Hosted {
             Timer::after_millis(100).await;
             match result {
                 Ok(()) => {
-                    esp_println::println!("SDIO card acquired (attempt {attempt})");
+                    log::info!("SDIO card acquired (attempt {attempt})");
                     break;
                 }
                 Err(error) if attempt == 15 => return Err(error),
@@ -366,7 +366,7 @@ impl Hosted {
                     Either::First(result) => result?,
                     Either::Second(()) => {
                         let r = unsafe { &*esp32p4::SDHOST::ptr() };
-                        esp_println::println!(
+                        log::info!(
                             "SDIO stalled: cmd={:08x} irq={:08x} mask={:08x} dma={:08x} dma_mask={:08x} status={:08x} bytes={} card={} dma_count={}",
                             r.cmd().read().bits(),
                             r.rintsts().read().bits(),
@@ -454,7 +454,7 @@ impl Hosted {
             Timer::after_millis(1500).await;
             let result = match with_timeout(Duration::from_secs(5), self.init(rx)).await {
                 Ok(Ok(())) => {
-                    esp_println::println!("ESP-Hosted initialization event received from C6");
+                    log::info!("ESP-Hosted initialization event received from C6");
                     self.configure(rx, password).await
                 }
                 Ok(Err(error)) => Err(error),
@@ -462,7 +462,7 @@ impl Hosted {
             };
             match result {
                 Ok(mac) => {
-                    esp_println::println!("Connecting to Wi-Fi {SSID}");
+                    log::info!("Connecting to Wi-Fi {SSID}");
                     return mac;
                 }
                 Err(error) => report(error),
@@ -492,11 +492,11 @@ fn decode_rpc(interface: u8, payload: &[u8], rpc: &mut Rpc) -> bool {
 
 fn report(error: Error) {
     match error {
-        Error::Bus(error) => esp_println::println!("ESP-Hosted SDIO error: {error:?}"),
+        Error::Bus(error) => log::info!("ESP-Hosted SDIO error: {error:?}"),
         Error::Rpc(id, status) => {
-            esp_println::println!("ESP-Hosted RPC {} failed ({status:#x})", id.0)
+            log::info!("ESP-Hosted RPC {} failed ({status:#x})", id.0)
         }
-        error => esp_println::println!("Wi-Fi startup or transport error: {error:?}"),
+        error => log::info!("Wi-Fi startup or transport error: {error:?}"),
     }
 }
 
@@ -504,7 +504,7 @@ async fn print_lease(stack: Stack<'_>) {
     loop {
         stack.wait_config_up().await;
         if let Some(config) = stack.config_v4() {
-            esp_println::println!("Wi-Fi joined {SSID}, IPv4 {}", config.address);
+            log::info!("Wi-Fi joined {SSID}, IPv4 {}", config.address);
         }
         stack.wait_config_down().await;
     }
@@ -519,13 +519,13 @@ pub async fn run(
     let password = PASSWORD.strip_suffix(b"\n").unwrap_or(PASSWORD);
     let password = password.strip_suffix(b"\r").unwrap_or(password);
     if SSID.is_empty() || SSID.len() > 32 {
-        esp_println::println!("P4_WIFI_SSID must contain 1 to 32 bytes");
+        log::info!("P4_WIFI_SSID must contain 1 to 32 bytes");
         return;
     }
     if !(8..=63).contains(&password.len())
         || !password.iter().all(|byte| matches!(byte, 0x20..=0x7e))
     {
-        esp_println::println!("Wi-Fi requires a local WPA2 passphrase in .cargo/wifi-password");
+        log::info!("Wi-Fi requires a local WPA2 passphrase in .cargo/wifi-password");
         return;
     }
 
@@ -545,7 +545,7 @@ pub async fn run(
     let mac = hosted.restart(rx, &mut reset, password).await;
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
-    static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
     let (mut transport, device) = channel::new(
         CHANNEL.init_with(channel::State::new),
         HardwareAddress::Ethernet(mac),
@@ -558,6 +558,7 @@ pub async fn run(
         RESOURCES.init_with(StackResources::new),
         seed,
     );
+    crate::remote_log::start(spawner, stack);
     crate::sendspin::start(spawner, stack);
     join(join(network.run(), print_lease(stack)), async {
         loop {

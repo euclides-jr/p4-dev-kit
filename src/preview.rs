@@ -49,7 +49,7 @@ impl Preview {
         match self.jpeg.decode(&frame) {
             Ok(_) => {
                 if !self.hardware_decode_reported {
-                    esp_println::println!("USB camera: hardware JPEG decode completed");
+                    log::info!("USB camera: hardware JPEG decode completed");
                     self.hardware_decode_reported = true;
                 }
                 ui.demo.set_camera_overlay(true);
@@ -58,7 +58,7 @@ impl Preview {
                 return true;
             }
             Err(error) if !self.hardware_error_reported => {
-                esp_println::println!(
+                log::info!(
                     "USB camera: hardware decode failed, using software: {error}"
                 );
                 self.hardware_error_reported = true;
@@ -88,7 +88,7 @@ impl Preview {
                 true
             }
             Err(error) => {
-                esp_println::println!("USB camera JPEG decode failed: {error:?}");
+                log::info!("USB camera JPEG decode failed: {error:?}");
                 false
             }
             _ => false,
@@ -98,7 +98,7 @@ impl Preview {
         if self.ppa_available {
             self.ppa_available = self.jpeg.draw_preview(framebuffer, x, y).await;
             if self.ppa_available && !self.ppa_reported {
-                esp_println::println!("USB camera: PPA preview scaling completed at {x},{y}");
+                log::info!("USB camera: PPA preview scaling completed at {x},{y}");
                 self.ppa_reported = true;
             }
         }

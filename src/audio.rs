@@ -76,7 +76,7 @@ impl Audio {
         let mut id = [0];
         bus.write_read(CODEC_ADDRESS, &[0xfd], &mut id)
             .map_err(Error::I2c)?;
-        esp_println::println!(
+        log::info!(
             "Audio: ES8311 ID {:02x}, {SAMPLE_RATE} Hz, 16-bit I2S",
             id[0],
         );
@@ -97,14 +97,14 @@ impl Audio {
         let mut input = match rx.read(rx_buffer) {
             Ok(transfer) => transfer,
             Err((error, rx, _)) => {
-                esp_println::println!("Audio RX could not start: {error:?}");
+                log::info!("Audio RX could not start: {error:?}");
                 return Self { tx, rx, amplifier };
             }
         };
         let mut output = match tx.write(tx_buffer) {
             Ok(transfer) => transfer,
             Err((error, tx, _)) => {
-                esp_println::println!("Audio TX could not start: {error:?}");
+                log::info!("Audio TX could not start: {error:?}");
                 let (rx, _) = input.stop();
                 return Self { tx, rx, amplifier };
             }
@@ -126,17 +126,17 @@ impl Audio {
                             .max(i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs());
                     }
                 }
-                esp_println::println!(
+                log::info!(
                     "Audio RX: {count} PCM bytes, peak L/R {}/{}",
                     peak[0],
                     peak[1]
                 );
             }
-            error => esp_println::println!("Audio RX DMA check failed: {error:?}"),
+            error => log::info!("Audio RX DMA check failed: {error:?}"),
         }
         match tx_result {
-            Ok(Ok(())) => esp_println::println!("Audio TX: silent DMA transfer completed"),
-            error => esp_println::println!("Audio TX DMA check failed: {error:?}"),
+            Ok(Ok(())) => log::info!("Audio TX: silent DMA transfer completed"),
+            error => log::info!("Audio TX DMA check failed: {error:?}"),
         }
         Self { tx, rx, amplifier }
     }
@@ -177,22 +177,22 @@ pub async fn log_playback() {
     loop {
         match PLAYBACK_EVENTS.receive().await {
             PlaybackEvent::Started(core) => {
-                esp_println::println!("Sendspin playback started on {core:?}")
+                log::info!("Sendspin playback started on {core:?}")
             }
             PlaybackEvent::StartFailed(error) => {
-                esp_println::println!("Sendspin DMA start failed: {error:?}");
+                log::info!("Sendspin DMA start failed: {error:?}");
             }
             PlaybackEvent::Stopped {
                 queued,
                 free_dma,
                 max_poll_gap,
             } => {
-                esp_println::println!(
+                log::info!(
                     "Sendspin DMA stopped while streaming: queued={queued} bytes, free_dma={free_dma} bytes, max_poll_gap={max_poll_gap} us"
                 );
             }
             PlaybackEvent::OwnershipStall { queued } => {
-                esp_println::println!("Sendspin DMA ownership stalled: queued={queued} bytes");
+                log::info!("Sendspin DMA ownership stalled: queued={queued} bytes");
             }
             PlaybackEvent::Progress {
                 submitted,
@@ -201,7 +201,7 @@ pub async fn log_playback() {
                 gain,
                 max_poll_gap,
             } => {
-                esp_println::println!(
+                log::info!(
                     "Sendspin I2S: submitted={submitted} bytes, peak16={peak}, queued={queued} bytes, gain_q15={gain}, max_poll_gap={max_poll_gap} us"
                 );
             }
@@ -220,7 +220,9 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
     const CHUNK: usize = SAMPLE_RATE as usize / 100 * pcm::FRAME_BYTES;
     const SIZE: usize = CHUNK * 8;
     let mut buffer = esp_hal::dma_tx_stream_buffer!(SIZE, CHUNK);
+    let heartbeat = &crate::watchdog::AUDIO;
     loop {
+        heartbeat.beat();
         let status = pcm::status();
         let now = Instant::now().as_micros() as i64;
         if status.first_time.is_none_or(|first| first > now + 2_000) {
@@ -259,6 +261,7 @@ pub async fn playback(mut tx: I2sTx<'static, Blocking>, mut amplifier: Output<'s
         let mut output_peak = 0;
         let mut measure_peak = true;
         loop {
+            heartbeat.beat();
             let current = pcm::status();
             if current.generation != status.generation {
                 break;

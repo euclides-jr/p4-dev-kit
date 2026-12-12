@@ -40,15 +40,22 @@ mod sendspin;
 #[path = "../wifi.rs"]
 mod wifi;
 
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    esp_println::println!("{info}");
-    loop {}
-}
+#[path = "../crash.rs"]
+mod crash;
+#[path = "../log_line.rs"]
+mod log_line;
+#[path = "../remote_log.rs"]
+mod remote_log;
+#[path = "../stack.rs"]
+mod stack;
+#[path = "../watchdog.rs"]
+mod watchdog;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_rtos::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
+    // Before anything else uses the stack below this frame.
+    stack::paint();
     board::run(spawner).await
 }

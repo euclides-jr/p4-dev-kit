@@ -2,7 +2,7 @@
 include = ["esp-config.toml"]
 
 [target.riscv32imafc-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32p4"
+runner = "espflash flash --monitor --chip esp32p4 --partition-table partitions.csv"
 
 [build]
 rustflags = [
@@ -15,3 +15,7 @@ target = "riscv32imafc-unknown-none-elf"
 
 [unstable]
 build-std = ["core"]
+
+[env]
+REMOTE_LOG_IP = "192.168.178.25"
+REMOTE_LOG_PORT = "5514"

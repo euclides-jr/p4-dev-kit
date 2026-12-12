@@ -25,8 +25,10 @@ pub async fn run(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    esp_println::logger::init_logger(log::LevelFilter::Warn);
-    esp_println::println!("P4 display firmware starting");
+    crate::remote_log::init();
+    let mut flash = esp_storage::FlashStorage::new(peripherals.FLASH);
+    crate::crash::boot(&mut flash);
+    log::info!("P4 display firmware starting");
 
     // Keep small working allocations in SRAM while leaving enough main-stack
     // headroom for the ESP-Hosted protobuf encoder/decoder call chain.
@@ -43,9 +45,9 @@ pub async fn run(spawner: Spawner) -> ! {
         }
     );
 
-    esp_println::println!("PSRAM initialized");
+    log::info!("PSRAM initialized");
 
-    esp_println::println!("Hello from the ESP32-P4-WIFI6-DEV-KIT!");
+    log::info!("Hello from the ESP32-P4-WIFI6-DEV-KIT!");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
@@ -91,7 +93,7 @@ pub async fn run(spawner: Spawner) -> ! {
         Timer::after_millis(100).await;
     }
     if !backlight_setup {
-        esp_println::println!("Backlight controller did not respond during startup");
+        log::info!("Backlight controller did not respond during startup");
     }
     Timer::after_millis(1000).await;
 
@@ -109,13 +111,13 @@ pub async fn run(spawner: Spawner) -> ! {
             match audio::Audio::new(&mut i2c, tx, rx, amplifier) {
                 Ok(audio) => Some(audio.check_dma().await),
                 Err(error) => {
-                    esp_println::println!("ES8311 initialization failed: {error:?}");
+                    log::info!("ES8311 initialization failed: {error:?}");
                     None
                 }
             }
         }
         Err(error) => {
-            esp_println::println!("Audio I2S initialization failed: {error:?}");
+            log::info!("Audio I2S initialization failed: {error:?}");
             None
         }
     };
@@ -129,7 +131,7 @@ pub async fn run(spawner: Spawner) -> ! {
 
         let buffers = allocate_sendspin_buffer(pcm::PSRAM_BYTES, External);
         let crypto = allocate_sendspin_buffer(pcm::CRYPTO_BYTES, Internal).or_else(|| {
-            esp_println::println!("Sendspin: using PSRAM for crypto buffers");
+            log::info!("Sendspin: using PSRAM for crypto buffers");
             allocate_sendspin_buffer(pcm::CRYPTO_BYTES, External)
         });
         if let (Some(buffers), Some(crypto)) = (buffers, crypto) {
@@ -149,7 +151,7 @@ pub async fn run(spawner: Spawner) -> ! {
             spawner.spawn(crate::audio::log_playback().expect("spawn audio logger once"));
             audio_spawner.spawn(crate::audio::playback(tx, amplifier).expect("spawn audio once"));
         } else {
-            esp_println::println!("Sendspin: unable to allocate playback buffers");
+            log::info!("Sendspin: unable to allocate playback buffers");
         }
     }
 
@@ -179,6 +181,13 @@ pub async fn run(spawner: Spawner) -> ! {
     // USB host stays off the display executor so rendering cannot delay its polling.
     spawner.spawn(usb_host::run(Usb::new_hs(peripherals.USB_HS)).expect("spawn USB host once"));
     spawner.spawn(crate::wifi::run(slot, reset, spawner).expect("spawn Wi-Fi task once"));
+    log::info!(
+        "Main stack: {} bytes usable, {} never used so far",
+        crate::stack::usable_bytes(),
+        crate::stack::unused_bytes()
+    );
+    // Last: the steps above may block for longer than the watchdog allows.
+    crate::watchdog::start(spawner, peripherals.TIMG1);
     core::future::pending().await
 }
 
@@ -195,12 +204,12 @@ async fn run_display(
     let mut app = App::new().expect("initialize player screen");
     app.draw(&mut framebuffer.0);
 
-    esp_println::println!("Slint framebuffer drawn");
+    log::info!("Slint framebuffer drawn");
     let touch = gt911::Gt911::detect(&mut i2c);
-    esp_println::println!("GT911 touchscreen detected: {}", touch.is_some());
+    log::info!("GT911 touchscreen detected: {}", touch.is_some());
     if let Some(touch) = &touch {
         if let Err(error) = touch.check_status(&mut i2c) {
-            esp_println::println!("GT911 status check failed: {error:?}");
+            log::info!("GT911 status check failed: {error:?}");
         }
     }
     let mut bus = MipiDsi::new(
@@ -219,7 +228,7 @@ async fn run_display(
             &[&mut framebuffer.0, &mut backbuffer.0],
         )
         .expect("start MIPI-DSI video stream");
-    esp_println::println!(
+    log::info!(
         "Waveshare 5-DSI-TOUCH-A display is streaming on {:?}",
         esp_hal::system::Cpu::current()
     );
@@ -234,10 +243,11 @@ async fn run_display(
         }
         let now = embassy_time::Instant::now();
         if now >= report_at {
-            esp_println::println!("Display scanout underrun checks in last 5 s: {underrun_checks}");
+            log::info!("Display scanout underrun checks in last 5 s: {underrun_checks}");
             underrun_checks = 0;
             report_at = now + Duration::from_secs(5);
         }
+        crate::watchdog::DISPLAY.beat();
         app.update();
         if app.draw(display.framebuffer_mut()) {
             display.commit();
@@ -248,7 +258,7 @@ async fn run_display(
             .await
             .is_err()
             {
-                esp_println::println!("Display VSYNC missing; waiting before drawing again");
+                log::info!("Display VSYNC missing; waiting before drawing again");
                 display.wait_for_vsync_async().await;
             }
             app.presented();

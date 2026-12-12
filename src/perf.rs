@@ -98,7 +98,7 @@ impl Sampler {
             target.0 += region.used;
             target.1 += region.size;
         }
-        esp_println::println!(
+        log::info!(
             "Perf: {} ms, {} frames, scheduled CPU {core0}/{core1} permille, SRAM {}/{}, PSRAM {}/{} bytes",
             elapsed / 1000,
             frames - self.frames,

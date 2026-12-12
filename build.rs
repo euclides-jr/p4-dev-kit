@@ -1,4 +1,34 @@
 fn main() {
+    // Stamps crash records so they can be matched to the ELF that produced
+    // them. Any rerun-if line disables Cargo's default "rerun on any change",
+    // so list every input of the firmware here.
+    for path in [
+        "src",
+        "ui",
+        "vendor",
+        "Cargo.toml",
+        "Cargo.lock",
+        "partitions.csv",
+        ".cargo",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    // Build-time settings read with option_env!: a new value is a new build.
+    for variable in [
+        "P4_WIFI_SSID",
+        "SENDSPIN_SERVER_IP",
+        "SENDSPIN_IDENTITY_KEY",
+        "REMOTE_LOG_IP",
+        "REMOTE_LOG_PORT",
+        "ESP_LOG",
+    ] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
+    let build_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("build clock must be after the Unix epoch")
+        .as_millis();
+    println!("cargo:rustc-env=FIRMWARE_BUILD_ID={build_id}");
     linker_be_nice();
     let password_path = ".cargo/wifi-password";
     println!("cargo:rerun-if-changed={password_path}");

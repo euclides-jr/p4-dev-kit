@@ -123,7 +123,7 @@ pub(super) async fn handshake(
         .encode_slice(&identity.public, &mut client_id)
         .unwrap();
     let client_id = core::str::from_utf8(&client_id).unwrap();
-    esp_println::println!("Sendspin client ID: {}", client_id);
+    log::info!("Sendspin client ID: {}", client_id);
 
     let mut message = super::Header {
         bytes: [0; 256],
@@ -214,7 +214,7 @@ pub(super) async fn handshake(
     if hello.kind != "server/hello" {
         return Err("expected encrypted server/hello");
     }
-    esp_println::println!("Sendspin Noise handshake verified");
+    log::info!("Sendspin Noise handshake verified");
 
     use super::SAMPLE_RATE;
     // Music Assistant 2.10.5 uses the list form and omits the PSK category.
@@ -293,6 +293,8 @@ pub(super) async fn run_session(
     )
     .await?;
     loop {
+        // Each pass is bounded by the 30 s receive deadline.
+        crate::watchdog::SENDSPIN.beat();
         // Keep room for a required reply even after an optional send. The TCP
         // stack can only free TX space while this task owns the socket.
         let can_send_control =
@@ -332,7 +334,7 @@ pub(super) async fn run_session(
             {
                 if let Some((sample, arrived)) = best.take() {
                     if !ready {
-                        esp_println::println!(
+                        log::info!(
                             "Sendspin clock sample {}, uncertainty {} us",
                             clock.samples + 1,
                             sample.uncertainty
@@ -346,7 +348,7 @@ pub(super) async fn run_session(
                     if let (Some(before), Some(after)) = (prior, clock.client_time(anchor)) {
                         let step = after.saturating_sub(before);
                         if step.unsigned_abs() > 1_000 {
-                            esp_println::println!(
+                            log::info!(
                                 "Sendspin clock step={}us uncertainty={}us samples={}",
                                 step,
                                 sample.uncertainty,
@@ -368,7 +370,7 @@ pub(super) async fn run_session(
                         .await?;
                         ready = synchronized;
                         if ready {
-                            esp_println::println!(
+                            log::info!(
                                 "Sendspin player ready (clock sample uncertainty {} us)",
                                 sample.uncertainty
                             );
@@ -431,7 +433,7 @@ pub(super) async fn run_session(
                         tx_frame,
                     )
                     .await?;
-                    esp_println::println!("Sendspin control sent: {}", command.name());
+                    log::info!("Sendspin control sent: {}", command.name());
                 }
                 continue;
             }
@@ -451,7 +453,7 @@ pub(super) async fn run_session(
         match message.opcode {
             8 => {
                 if len >= 2 {
-                    esp_println::println!(
+                    log::info!(
                         "Sendspin WebSocket close code={}",
                         u16::from_be_bytes([frame[0], frame[1]])
                     );
@@ -483,7 +485,7 @@ pub(super) async fn run_session(
                 let local = clock.client_time(timestamp_us).unwrap_or(arrived);
                 let payload = &plaintext[header + 1..len];
                 if chunks == 0 {
-                    esp_println::println!(
+                    log::info!(
                         "Sendspin received first PCM chunk ({} bytes, {} us until playback)",
                         payload.len(),
                         local.saturating_sub(arrived)
@@ -505,7 +507,7 @@ pub(super) async fn run_session(
                     let drift_ppm = clock
                         .transform()
                         .map_or(0, |c| (c.drift * 1_000_000.) as i64);
-                    esp_println::println!(
+                    log::info!(
                         "Sendspin rx chunks={chunks} pcm_bytes={received_pcm_bytes} server_us={timestamp_us} received_us={arrived} lead_us={} decrypt_us={decrypt_us} clock_samples={} drift_ppm={drift_ppm} tcp_rx_queued={} decrypt_max_us={decrypt_max_us} decrypt_total_us={decrypt_total_us} input_peak16={input_peak}",
                         local.saturating_sub(arrived),
                         clock.samples,
@@ -587,11 +589,11 @@ pub(super) async fn run_session(
                         .await?;
                     }
                     if active {
-                        esp_println::println!(
+                        log::info!(
                             "Sendspin server activated the 48 kHz stereo PCM player role"
                         );
                     } else {
-                        esp_println::println!("Sendspin connected, waiting for player activation");
+                        log::info!("Sendspin connected, waiting for player activation");
                     }
                 }
             }
@@ -632,9 +634,9 @@ pub(super) async fn run_session(
                         && player.bit_depth == 16;
                     pcm::clear();
                     if streaming {
-                        esp_println::println!("Sendspin received 48 kHz stereo PCM stream/start");
+                        log::info!("Sendspin received 48 kHz stereo PCM stream/start");
                     } else {
-                        esp_println::println!("Sendspin rejected unsupported stream/start");
+                        log::info!("Sendspin rejected unsupported stream/start");
                     }
                 }
             }
@@ -660,7 +662,7 @@ pub(super) async fn run_session(
                             / (super::SAMPLE_RATE as usize * pcm::FRAME_BYTES);
                         // Pause ends the stream. Discard its send-ahead and stop DMA.
                         pcm::clear();
-                        esp_println::println!(
+                        log::info!(
                             "Sendspin stream ended after {chunks} PCM chunks with {queued_ms} ms queued"
                         );
                     }
@@ -683,7 +685,7 @@ pub(super) async fn run_session(
                     }
                     *settings = (volume, muted);
                     pcm::set_volume(volume, muted);
-                    esp_println::println!("Sendspin output volume: {}%, muted={}", volume, muted);
+                    log::info!("Sendspin output volume: {}%, muted={}", volume, muted);
                     send_player_state(
                         socket,
                         &mut transport,
@@ -900,7 +902,7 @@ async fn receive(
             match kind {
                 8 => {
                     if let [first, second, reason @ ..] = payload {
-                        esp_println::println!(
+                        log::info!(
                             "Sendspin WebSocket closed with code {} ({})",
                             u16::from_be_bytes([*first, *second]),
                             core::str::from_utf8(reason).unwrap_or("")
@@ -915,7 +917,7 @@ async fn receive(
             continue;
         }
         if kind != opcode {
-            esp_println::println!("Unexpected Sendspin WebSocket opcode {}", kind);
+            log::info!("Unexpected Sendspin WebSocket opcode {}", kind);
             return Err("unexpected WebSocket frame");
         }
         let len = match head[1] {

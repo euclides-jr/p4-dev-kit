@@ -33,7 +33,7 @@ pub fn start(spawner: Spawner, stack: Stack<'static>) {
     };
     match address.parse() {
         Ok(address) => spawner.spawn(probe(stack, address).unwrap()),
-        Err(_) => esp_println::println!("SENDSPIN_SERVER_IP must be an IPv4 address"),
+        Err(_) => log::info!("SENDSPIN_SERVER_IP must be an IPv4 address"),
     }
 }
 
@@ -44,15 +44,18 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
     };
     stack.wait_config_up().await;
     let Some(identity) = noise::identity() else {
-        esp_println::println!(
+        log::info!(
             "Set SENDSPIN_IDENTITY_KEY to a base64url-encoded 32-byte private key"
         );
         return;
     };
     // Retain Music Assistant's volume and mute across transport/session failures.
     let mut settings = (25u8, false);
+    let heartbeat = &crate::watchdog::SENDSPIN;
     loop {
+        heartbeat.pause();
         stack.wait_config_up().await;
+        heartbeat.beat();
         {
             let mut socket = TcpSocket::new(stack, &mut *buffers.tcp_rx, &mut *buffers.tcp_tx);
             socket.set_nagle_enabled(false);
@@ -78,7 +81,7 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
                     controller::set_connected(false);
                     pcm::reset();
                     if let Err(reason) = session {
-                        esp_println::println!(
+                        log::info!(
                             "Sendspin session ended: {reason}, TCP state={:?}, RX={} bytes, TX={} bytes",
                             socket.state(),
                             socket.recv_queue(),
@@ -88,8 +91,8 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
                         let _ = with_timeout(Duration::from_millis(250), socket.flush()).await;
                     }
                 }
-                Ok(Err(reason)) => esp_println::println!("Sendspin probe failed: {}", reason),
-                Err(_) => esp_println::println!("Sendspin probe timed out"),
+                Ok(Err(reason)) => log::info!("Sendspin probe failed: {}", reason),
+                Err(_) => log::info!("Sendspin probe timed out"),
             }
         }
         Timer::after_secs(5).await;

@@ -104,7 +104,7 @@ pub(super) fn set_supported(supported: &[&str]) {
         changed
     });
     if changed {
-        esp_println::println!("Sendspin controller commands: {supported:?}");
+        log::info!("Sendspin controller commands: {supported:?}");
     }
 }
 

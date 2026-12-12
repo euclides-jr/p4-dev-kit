@@ -26,9 +26,10 @@ A temporary TCP diagnostic received and acknowledged 8 MiB at about 999 KiB/s. T
 
 Volume and mute apply during rendering, so they affect audio already queued in PSRAM. Commands received during clock synchronization take effect and persist across Sendspin and Wi-Fi reconnects. A board restart or power cycle restores 25% volume with mute off.
 
-Run the portable framing, clock, and PCM tests from the repository root:
+Run the shared framing and clock tests and the board-specific PCM tests:
 
 ```sh
+cargo +stable test --manifest-path ../esp-audio-common/Cargo.toml --target x86_64-unknown-linux-gnu
 rustc --edition 2024 --test src/lib.rs -o /tmp/p4-sendspin-tests
 /tmp/p4-sendspin-tests
 ```

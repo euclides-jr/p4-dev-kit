@@ -85,7 +85,13 @@ async fn stream(
     let mut rx_meta = [PacketMetadata::EMPTY; 1];
     let mut rx_bytes = [0; 16];
     let mut tx_meta = [PacketMetadata::EMPTY; SOCKET_PACKETS];
-    let mut tx_bytes = [0; SOCKET_PACKETS * PACKET_BYTES];
+    let Some(mut tx_bytes) = crate::board::allocate_buffer(
+        SOCKET_PACKETS * PACKET_BYTES,
+        esp_alloc::MemoryCapability::External,
+    ) else {
+        log::error!("Microphone streaming: no PSRAM for the UDP queue");
+        return;
+    };
     let mut socket = UdpSocket::new(
         stack,
         &mut rx_meta,
@@ -147,6 +153,10 @@ async fn stream(
                     let pending = transfer.available_bytes() / FRAME_BYTES;
                     let captured = packetizer.first_frame_us(last_data.as_micros(), pending);
                     let packet = packetizer.take(captured);
+                    if crate::intercom_audio::mic_muted() {
+                        packetizer.restart();
+                        continue;
+                    }
                     let sent =
                         with_timeout(SEND_TIMEOUT, socket.send_to(packet, (address, port))).await;
                     let counter = if matches!(sent, Ok(Ok(()))) {

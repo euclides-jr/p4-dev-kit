@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use aligned::{A4, Aligned};
 use embassy_futures::join::join;
 use embassy_net::{Config, Stack, StackResources};
@@ -32,6 +34,21 @@ const TX_MASK: u32 = 0x0fff;
 const FIFO_END: u32 = 0x1f800;
 const HEADER: usize = 12;
 const SERIAL_TLV: usize = 12;
+
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_connected() -> bool {
+    CONNECTED.load(Ordering::Relaxed)
+}
+
+fn publish_link(runner: &mut channel::Runner<'_, MTU>, associated: bool) {
+    runner.set_link_state(if associated {
+        LinkState::Up
+    } else {
+        LinkState::Down
+    });
+    CONNECTED.store(associated, Ordering::Relaxed);
+}
 
 type Card = SdioCard<Slot<'static, 1, Async>, Delay>;
 
@@ -422,11 +439,7 @@ impl Hosted {
                     embassy_futures::yield_now().await;
                 }
             }
-            runner.set_link_state(if self.associated {
-                LinkState::Up
-            } else {
-                LinkState::Down
-            });
+            publish_link(runner, self.associated);
             if let Some(packet) = runner.try_tx_buf() {
                 active = true;
                 tx_frames = tx_frames.wrapping_add(1);
@@ -571,8 +584,8 @@ pub async fn run(
     let mac = hosted.restart(rx, &mut reset, password).await;
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
-    // DHCP, remote log, Sendspin, intercom mic and speaker, plus headroom.
-    static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+    // DHCP, DNS, NTP, remote log, Sendspin, Music Assistant, Home Assistant, and intercom signaling and audio.
+    static RESOURCES: StaticCell<StackResources<14>> = StaticCell::new();
     let (mut transport, device) = channel::new(
         CHANNEL.init_with(channel::State::new),
         HardwareAddress::Ethernet(mac),
@@ -585,9 +598,14 @@ pub async fn run(
         RESOURCES.init_with(StackResources::new),
         seed,
     );
+    spawner.spawn(crate::wall_clock::synchronize(stack).unwrap());
     crate::remote_log::start(spawner, stack);
     crate::sendspin::start(spawner, stack);
+    crate::music_library::start(spawner, stack);
+    crate::home_assistant::start(spawner, stack);
     // Intercom satellite audio, relayed by the NanoPi's PCM bridge.
+    crate::intercom::start(spawner, stack);
+    crate::intercom_audio::start(spawner, stack);
     crate::mic::start(spawner, stack);
     crate::speaker::start(spawner, stack);
     join(join(network.run(), print_lease(stack)), async {
@@ -595,7 +613,7 @@ pub async fn run(
             if let Err(error) = hosted.run_network(rx, &mut transport).await {
                 report(error);
             }
-            transport.set_link_state(LinkState::Down);
+            publish_link(&mut transport, false);
             let mac = hosted.restart(rx, &mut reset, password).await;
             transport.set_hardware_address(HardwareAddress::Ethernet(mac));
         }

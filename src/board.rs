@@ -129,10 +129,10 @@ pub async fn run(spawner: Spawner) -> ! {
         use crate::sendspin::pcm;
         use esp_alloc::MemoryCapability::{External, Internal};
 
-        let buffers = allocate_sendspin_buffer(pcm::PSRAM_BYTES, External);
-        let crypto = allocate_sendspin_buffer(pcm::CRYPTO_BYTES, Internal).or_else(|| {
+        let buffers = allocate_buffer(pcm::PSRAM_BYTES, External);
+        let crypto = allocate_buffer(pcm::CRYPTO_BYTES, Internal).or_else(|| {
             log::info!("Sendspin: using PSRAM for crypto buffers");
-            allocate_sendspin_buffer(pcm::CRYPTO_BYTES, External)
+            allocate_buffer(pcm::CRYPTO_BYTES, External)
         });
         if let (Some(buffers), Some(crypto)) = (buffers, crypto) {
             pcm::init(
@@ -270,7 +270,7 @@ async fn run_display(
     }
 }
 
-fn allocate_sendspin_buffer(
+pub(crate) fn allocate_buffer(
     len: usize,
     capability: esp_alloc::MemoryCapability,
 ) -> Option<alloc::boxed::Box<[u8]>> {

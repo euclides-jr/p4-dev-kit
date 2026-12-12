@@ -32,6 +32,7 @@ component TransportButton inherits Rectangle {
 component SidebarTab inherits Rectangle {
     in property <image> icon;
     in property <bool> selected: false;
+    in property <bool> indicator: false;
     in property <string> label;
     callback activated();
     width: 96px;
@@ -46,6 +47,14 @@ component SidebarTab inherits Rectangle {
         source: root.icon;
         colorize: root.selected ? #68cdbd : #9eb0c6;
     }
+    if root.indicator: Rectangle {
+        x: parent.width - 22px;
+        y: 12px;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: #68cdbd;
+    }
     tab-touch := TouchArea {
         accessible-role: button;
         accessible-label: root.label;
@@ -53,7 +62,7 @@ component SidebarTab inherits Rectangle {
     }
 }
 
-component TimerButton inherits Rectangle {
+component PanelButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> primary: false;
@@ -78,6 +87,212 @@ component TimerButton inherits Rectangle {
         accessible-label: root.label;
         clicked => { root.activated(); }
     }
+}
+
+export struct LightTileState {
+    label: string,
+    state: string,
+    is-on: bool,
+    available: bool,
+}
+
+component LightTile inherits Rectangle {
+    in property <LightTileState> light;
+    callback activated();
+
+    width: 314px;
+    height: 164px;
+    border-radius: 24px;
+    border-width: 2px;
+    border-color: root.light.is-on ? #4c9f96 : #334256;
+    background: light-touch.pressed ? #384759 : root.light.is-on ? #24443f : #202c3c;
+
+    Image {
+        x: 24px;
+        y: 22px;
+        width: 44px;
+        height: 44px;
+        source: @image-url("icons/light-bulb.png");
+        colorize: root.light.is-on ? #68cdbd : #9eb0c6;
+    }
+    Rectangle {
+        x: parent.width - self.width - 24px;
+        y: 27px;
+        width: 58px;
+        height: 32px;
+        border-radius: 16px;
+        background: root.light.is-on ? #68cdbd : root.light.available ? #40516a : #303d50;
+        Rectangle {
+            x: root.light.is-on ? parent.width - self.width - 4px : 4px;
+            y: 4px;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.light.is-on ? #102d2b : root.light.available ? #edf5ff : #758197;
+        }
+    }
+    Text {
+        x: 24px;
+        y: 80px;
+        width: parent.width - 48px;
+        text: root.light.label;
+        overflow: elide;
+        font-size: 30px;
+        font-weight: 600;
+        color: #edf5ff;
+    }
+    Text {
+        x: 24px;
+        y: 124px;
+        text: root.light.state;
+        font-size: 20px;
+        color: root.light.is-on ? #9ae2d7 : #9eb0c6;
+    }
+    light-touch := TouchArea {
+        enabled: root.light.available;
+        accessible-role: button;
+        accessible-label: root.light.label + ", " + root.light.state;
+        clicked => { root.activated(); }
+    }
+}
+
+export struct LibraryRow {
+    title: string,
+    subtitle: string,
+    openable: bool,
+    playable: bool,
+}
+
+component LibraryItem inherits Rectangle {
+    in property <LibraryRow> item;
+    in property <bool> starting-playback: false;
+    callback activated();
+    callback play();
+
+    background: row-touch.pressed ? #384759 : #202c3c;
+    border-radius: 12px;
+    // Embedded fonts need a full line box when elision is enabled.
+    Text {
+        x: 16px;
+        y: root.item.subtitle == "" ? 0px : (parent.height - 58px) / 2;
+        width: parent.width - (root.item.playable || root.item.openable ? 80px : 32px);
+        height: root.item.subtitle == "" ? parent.height : 32px;
+        text: root.item.title;
+        overflow: elide;
+        vertical-alignment: center;
+        font-size: 22px;
+        font-weight: 600;
+        color: #edf5ff;
+    }
+    if root.item.subtitle != "": Text {
+        x: 16px;
+        y: (parent.height - 58px) / 2 + 28px;
+        width: parent.width - (root.item.playable || root.item.openable ? 80px : 32px);
+        height: 30px;
+        text: root.item.subtitle;
+        vertical-alignment: center;
+        overflow: elide;
+        font-size: 20px;
+        color: #9eb0c6;
+    }
+    if root.item.openable && !root.item.playable: Text {
+        x: parent.width - 44px;
+        width: 28px;
+        height: parent.height;
+        text: "›";
+        font-size: 30px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: #9eb0c6;
+    }
+    row-touch := TouchArea {
+        enabled: root.item.openable || (root.item.playable && !root.starting-playback);
+        accessible-role: button;
+        accessible-label: root.item.title;
+        clicked => { root.activated(); }
+    }
+    if root.item.playable: Rectangle {
+        x: parent.width - self.width - 10px;
+        y: (parent.height - self.height) / 2;
+        width: 54px;
+        height: 48px;
+        border-radius: 12px;
+        background: root.starting-playback ? #202a39 : play-touch.pressed ? #8fddd0 : #68cdbd;
+
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 22px;
+            height: 22px;
+            source: @image-url("icons/play.png");
+            colorize: root.starting-playback ? #758197 : #101e27;
+        }
+        play-touch := TouchArea {
+            enabled: !root.starting-playback;
+            accessible-role: button;
+            accessible-label: "Play " + root.item.title;
+            clicked => { root.play(); }
+        }
+    }
+}
+
+export struct IntercomPeer {
+    name: string,
+    status: string,
+    can-call: bool,
+}
+
+component IntercomPeerRow inherits Rectangle {
+    in property <IntercomPeer> peer;
+    callback dial();
+
+    background: #202c3c;
+    border-radius: 16px;
+    Text {
+        x: 18px;
+        y: (parent.height - 62px) / 2 + 1px;
+        width: parent.width - 192px;
+        height: 36px;
+        text: root.peer.name;
+        overflow: elide;
+        vertical-alignment: center;
+        font-size: 25px;
+        font-weight: 600;
+        color: #edf5ff;
+    }
+    Text {
+        x: 18px;
+        y: (parent.height - 62px) / 2 + 32px;
+        height: 28px;
+        text: root.peer.status;
+        vertical-alignment: center;
+        font-size: 20px;
+        color: #9eb0c6;
+    }
+    PanelButton {
+        x: parent.width - self.width - 10px;
+        y: (parent.height - self.height) / 2;
+        width: 136px;
+        height: 52px;
+        label: "Call";
+        enabled: root.peer.can-call;
+        activated => { root.dial(); }
+    }
+}
+
+component ListPanel inherits Rectangle {
+    in property <length> area-width;
+    in property <length> area-height;
+    out property <length> inset: 16px;
+
+    x: self.inset;
+    y: 72px;
+    width: self.area-width - 2 * self.inset;
+    height: self.area-height - self.y - self.inset;
+    border-radius: 24px;
+    background: #172231;
+    border-width: 2px;
+    border-color: #27364a;
 }
 
 export component PlayerScreen inherits Window {
@@ -115,6 +330,43 @@ export component PlayerScreen inherits Window {
     callback timer-toggle();
     callback timer-reset();
     callback timer-stop-alarm();
+    in property <[LightTileState]> lights;
+    in property <string> lights-status;
+    callback light-toggle(int);
+    in property <string> current-time: "--:--";
+    in property <bool> wifi-connected: false;
+    in property <[LibraryRow]> library-items;
+    in property <string> library-title: "Library";
+    in property <string> library-status;
+    in property <string> library-page;
+    in property <int> library-category: 1;
+    in property <bool> library-at-root: true;
+    in property <bool> library-has-previous: false;
+    in property <bool> library-has-next: false;
+    in property <bool> library-can-retry: false;
+    callback library-open();
+    callback library-select-category(int);
+    callback library-select-row(int);
+    callback library-play-row(int);
+    in property <bool> library-starting-playback: false;
+    in property <string> library-play-status;
+    callback library-back();
+    callback library-previous();
+    callback library-next();
+    callback library-retry();
+    in property <[IntercomPeer]> intercom-peers;
+    in property <string> intercom-status: "Connecting to Intercom…";
+    in property <string> intercom-call-name;
+    in property <string> intercom-call-status;
+    in property <bool> intercom-in-call: false;
+    in property <bool> intercom-can-hang-up: false;
+    callback intercom-dial(int);
+    callback intercom-hang-up();
+    in property <bool> intercom-mic-muted: false;
+    in property <bool> intercom-speaker-muted: false;
+    in property <bool> intercom-audio-synced: false;
+    callback intercom-toggle-mic();
+    callback intercom-toggle-speaker();
 
     width: 1280px;
     height: 720px;
@@ -345,7 +597,7 @@ export component PlayerScreen inherits Window {
             font-size: 25px;
             color: #9eb0c6;
         }
-        TimerButton {
+        PanelButton {
             x: 75px;
             y: 316px;
             width: 130px;
@@ -353,7 +605,7 @@ export component PlayerScreen inherits Window {
             enabled: !root.timer-running;
             activated => { root.timer-adjust(-60); }
         }
-        TimerButton {
+        PanelButton {
             x: 220px;
             y: 316px;
             width: 130px;
@@ -361,7 +613,7 @@ export component PlayerScreen inherits Window {
             enabled: !root.timer-running;
             activated => { root.timer-adjust(-10); }
         }
-        TimerButton {
+        PanelButton {
             x: 370px;
             y: 316px;
             width: 130px;
@@ -369,7 +621,7 @@ export component PlayerScreen inherits Window {
             enabled: !root.timer-running;
             activated => { root.timer-adjust(10); }
         }
-        TimerButton {
+        PanelButton {
             x: 515px;
             y: 316px;
             width: 130px;
@@ -377,7 +629,7 @@ export component PlayerScreen inherits Window {
             enabled: !root.timer-running;
             activated => { root.timer-adjust(60); }
         }
-        TimerButton {
+        PanelButton {
             x: 165px;
             y: 440px;
             label: root.timer-alarm ? "Stop sound" : root.timer-running ? "Pause" : "Start";
@@ -388,12 +640,278 @@ export component PlayerScreen inherits Window {
                 else { root.timer-toggle(); }
             }
         }
-        TimerButton {
+        PanelButton {
             x: parent.width - self.width - 165px;
             y: 440px;
             label: "Reset";
             activated => { root.timer-reset(); }
         }
+    }
+
+    if root.active-tab == 2: Rectangle {
+        x: (parent.width - 128px - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 720px;
+        height: 576px;
+        border-radius: 44px;
+        background: #172231;
+        border-width: 2px;
+        border-color: #27364a;
+
+        Text {
+            x: 36px;
+            y: 37px;
+            text: "Lights";
+            font-size: 36px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        Text {
+            x: 36px;
+            y: 91px;
+            text: root.lights-status;
+            font-size: 22px;
+            color: #9eb0c6;
+        }
+        for light[index] in root.lights: LightTile {
+            x: 36px + Math.mod(index, 2) * 334px;
+            y: 146px + Math.floor(index / 2) * 184px;
+            light: light;
+            activated => { root.light-toggle(index); }
+        }
+    }
+
+    if root.active-tab == 3: ListPanel {
+        area-width: parent.width - 128px;
+        area-height: parent.height;
+        private property <length> category-gap: 8px;
+        private property <length> category-width: (self.width - 2 * self.inset - 4 * self.category-gap) / 5;
+        private property <length> row-height: 70px;
+        private property <length> row-gap: 4px;
+
+        Text {
+            x: parent.inset;
+            y: parent.inset;
+            width: parent.width - 2 * parent.inset - (root.library-at-root ? 0px : 140px);
+            height: 52px;
+            text: root.library-title;
+            overflow: elide;
+            vertical-alignment: center;
+            font-size: 36px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        if !root.library-at-root: PanelButton {
+            x: parent.width - self.width - parent.inset;
+            y: parent.inset;
+            width: 124px;
+            height: 46px;
+            label: "Back";
+            activated => { root.library-back(); }
+        }
+        for label[index] in ["Artists", "Albums", "Tracks", "Playlists", "Folders"]: PanelButton {
+            x: parent.inset + index * (parent.category-width + parent.category-gap);
+            y: 70px;
+            width: parent.category-width;
+            height: 46px;
+            label: label;
+            primary: root.library-category == index;
+            activated => { root.library-select-category(index); }
+        }
+        for entry[index] in root.library-items: LibraryItem {
+            x: parent.inset;
+            y: 124px + index * (parent.row-height + parent.row-gap);
+            width: parent.width - 2 * parent.inset;
+            height: parent.row-height;
+            item: entry;
+            starting-playback: root.library-starting-playback;
+            activated => { root.library-select-row(index); }
+            play => { root.library-play-row(index); }
+        }
+        if root.library-status != "": Text {
+            x: parent.inset;
+            y: 258px;
+            width: parent.width - 2 * parent.inset;
+            text: root.library-status;
+            horizontal-alignment: center;
+            font-size: 25px;
+            color: #9eb0c6;
+        }
+        if root.library-can-retry: PanelButton {
+            x: (parent.width - self.width) / 2;
+            y: 316px;
+            width: 148px;
+            height: 52px;
+            label: "Retry";
+            activated => { root.library-retry(); }
+        }
+        if root.library-page != "" || root.library-play-status != "": Rectangle {
+            x: parent.inset;
+            y: parent.height - self.height - parent.inset;
+            width: parent.width - 2 * parent.inset;
+            height: 46px;
+            Text {
+                x: root.library-page != "" ? 160px : 0px;
+                width: parent.width - 2 * self.x;
+                height: parent.height;
+                text: root.library-play-status != "" ? root.library-play-status : root.library-page;
+                overflow: elide;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-size: 20px;
+                color: #9eb0c6;
+            }
+            if root.library-page != "": PanelButton {
+                x: 0px;
+                width: 150px;
+                height: 46px;
+                label: "Previous";
+                enabled: root.library-has-previous;
+                activated => { root.library-previous(); }
+            }
+            if root.library-page != "": PanelButton {
+                x: parent.width - self.width;
+                width: 150px;
+                height: 46px;
+                label: "Next";
+                enabled: root.library-has-next;
+                activated => { root.library-next(); }
+            }
+        }
+    }
+
+    if root.active-tab == 4: ListPanel {
+        area-width: parent.width - 128px;
+        area-height: parent.height;
+        private property <length> controls-y: root.intercom-status == "" ? 72px : 104px;
+        private property <length> body-y: self.controls-y + 64px;
+
+        Text {
+            x: parent.inset;
+            y: parent.inset;
+            height: 46px;
+            text: "Intercom";
+            vertical-alignment: center;
+            font-size: 36px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        if root.intercom-status != "": Text {
+            x: parent.inset;
+            y: 66px;
+            width: parent.width - 2 * parent.inset;
+            text: root.intercom-status;
+            overflow: elide;
+            font-size: 22px;
+            color: #9eb0c6;
+        }
+        PanelButton {
+            x: parent.inset;
+            y: parent.controls-y;
+            width: 184px;
+            height: 48px;
+            label: root.intercom-mic-muted ? "Unmute mic" : "Mute mic";
+            primary: root.intercom-mic-muted;
+            activated => { root.intercom-toggle-mic(); }
+        }
+        PanelButton {
+            x: parent.inset + 196px;
+            y: parent.controls-y;
+            width: 232px;
+            height: 48px;
+            label: root.intercom-speaker-muted ? "Unmute speaker" : "Mute speaker";
+            primary: root.intercom-speaker-muted;
+            activated => { root.intercom-toggle-speaker(); }
+        }
+        if !root.intercom-audio-synced: Text {
+            x: parent.inset + 446px;
+            y: parent.controls-y;
+            width: parent.width - self.x - parent.inset;
+            height: 48px;
+            text: "Bridge sync pending";
+            font-size: 20px;
+            vertical-alignment: center;
+            color: #9eb0c6;
+        }
+        if root.intercom-in-call: Rectangle {
+            x: parent.inset;
+            y: parent.body-y;
+            width: parent.width - 2 * parent.inset;
+            height: 86px;
+            background: #24443f;
+            border-radius: 20px;
+            border-width: 2px;
+            border-color: #4c9f96;
+
+            Text {
+                x: 18px;
+                y: 12px;
+                width: parent.width - 195px;
+                text: root.intercom-call-name;
+                overflow: elide;
+                font-size: 26px;
+                font-weight: 600;
+                color: #edf5ff;
+            }
+            Text {
+                x: 18px;
+                y: 49px;
+                text: root.intercom-call-status;
+                font-size: 20px;
+                color: #9ae2d7;
+            }
+            PanelButton {
+                x: parent.width - self.width - 12px;
+                y: 18px;
+                width: 146px;
+                height: 50px;
+                label: "End call";
+                enabled: root.intercom-can-hang-up;
+                activated => { root.intercom-hang-up(); }
+            }
+        }
+        Flickable {
+            private property <length> row-height: 80px;
+            private property <length> row-gap: 8px;
+
+            x: parent.inset;
+            y: parent.body-y + (root.intercom-in-call ? 102px : 0px);
+            width: parent.width - 2 * parent.inset;
+            height: parent.height - self.y - parent.inset;
+            viewport-width: self.width;
+            viewport-height: Math.max(self.height, root.intercom-peers.length * (self.row-height + self.row-gap) - self.row-gap);
+
+            for peer[index] in root.intercom-peers: IntercomPeerRow {
+                x: 0px;
+                y: index * (parent.row-height + parent.row-gap);
+                width: parent.width;
+                height: parent.row-height;
+                peer: peer;
+                dial => { root.intercom-dial(index); }
+            }
+        }
+    }
+
+    Text {
+        x: 32px;
+        y: 24px;
+        height: 40px;
+        text: root.current-time;
+        vertical-alignment: center;
+        font-size: 30px;
+        font-weight: 600;
+        color: #edf5ff;
+    }
+
+    if root.wifi-connected: Image {
+        x: 132px;
+        y: 29px;
+        width: 30px;
+        height: 30px;
+        source: @image-url("icons/wifi.png");
+        colorize: #68cdbd;
+        accessible-role: image;
+        accessible-label: "Wi-Fi connected";
     }
 
     Rectangle {
@@ -417,6 +935,34 @@ export component PlayerScreen inherits Window {
             label: "Timer";
             selected: root.active-tab == 1;
             activated => { root.active-tab = 1; }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 264px;
+            icon: @image-url("icons/light-bulb.png");
+            label: "Lights";
+            selected: root.active-tab == 2;
+            activated => { root.active-tab = 2; }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 376px;
+            icon: @image-url("icons/library.png");
+            label: "Library";
+            selected: root.active-tab == 3;
+            activated => {
+                root.active-tab = 3;
+                root.library-open();
+            }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 488px;
+            icon: @image-url("icons/phone.png");
+            label: "Phone";
+            selected: root.active-tab == 4;
+            indicator: root.intercom-in-call;
+            activated => { root.active-tab = 4; }
         }
     }
 

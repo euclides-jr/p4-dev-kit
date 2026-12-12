@@ -1,8 +1,8 @@
 //! Receives room audio over UDP from one fixed sender (the Intercom PCM bridge
 //! on the NanoPi) and mixes it over Sendspin into the I²S output. The wire
 //! format and jitter buffer are in `esp_audio_common::speaker_stream`.
+use alloc::boxed::Box;
 use core::{
-    alloc::Layout,
     cell::RefCell,
     net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -27,10 +27,17 @@ const MAX_BUFFER_MS: usize = 250;
 /// 500 ms of stereo PCM16, in PSRAM: twice the largest target.
 const RING_FRAMES: usize = speaker_stream::SAMPLE_RATE as usize / 2;
 const RING_BYTES: usize = RING_FRAMES * 4;
+// One 10 ms output block. Drain queued room audio into silence while muted.
+const DISCARD_BYTES: usize = speaker_stream::SAMPLE_RATE as usize / 100 * 4;
 /// Datagrams queued in smoltcp between task wakeups, about 80 ms of mono.
 const SOCKET_PACKETS: usize = 8;
 
-static BUFFER: Mutex<RefCell<Option<JitterBuffer<'static>>>> = Mutex::new(RefCell::new(None));
+struct RoomAudio {
+    jitter: JitterBuffer<'static>,
+    discard: &'static mut [u8],
+}
+
+static BUFFER: Mutex<RefCell<Option<RoomAudio>>> = Mutex::new(RefCell::new(None));
 /// Mirrors `JitterBuffer::is_playing` for the amplifier, without a lock.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
@@ -44,15 +51,24 @@ static MAX_GAP_US: AtomicU32 = AtomicU32::new(0);
 pub fn mix(block: &mut [u8]) {
     critical_section::with(|cs| {
         if let Some(buffer) = BUFFER.borrow_ref_mut(cs).as_mut() {
-            buffer.mix(block);
-            PLAYING.store(buffer.is_playing(), Ordering::Relaxed);
+            let muted = crate::intercom_audio::speaker_muted();
+            if muted {
+                for part in block.chunks(DISCARD_BYTES) {
+                    let discard = &mut buffer.discard[..part.len()];
+                    discard.fill(0);
+                    buffer.jitter.mix(discard);
+                }
+            } else {
+                buffer.jitter.mix(block);
+            }
+            PLAYING.store(!muted && buffer.jitter.is_playing(), Ordering::Relaxed);
         }
     });
 }
 
 /// Room audio is being played (a call is active).
 pub fn is_playing() -> bool {
-    PLAYING.load(Ordering::Relaxed)
+    !crate::intercom_audio::speaker_muted() && PLAYING.load(Ordering::Relaxed)
 }
 
 pub struct Diagnostics {
@@ -70,7 +86,7 @@ pub fn diagnostics() -> Option<Diagnostics> {
         BUFFER
             .borrow_ref(cs)
             .as_ref()
-            .map(|b| (b.stats, b.level(), b.target()))
+            .map(|b| (b.jitter.stats, b.jitter.level(), b.jitter.target()))
     })?;
     Some(Diagnostics {
         stats,
@@ -101,29 +117,39 @@ pub fn start(spawner: Spawner, stack: Stack<'static>) {
         .and_then(|ms| ms.parse().ok())
         .unwrap_or(DEFAULT_BUFFER_MS)
         .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
-    let layout = Layout::from_size_align(RING_BYTES, 4).expect("fixed ring layout");
-    // SAFETY: the allocation is checked for null, never freed, and only
-    // reachable through the slice below.
-    let ring = unsafe {
-        let pointer =
-            esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout);
-        if pointer.is_null() {
-            log::error!("Room audio: no PSRAM for the {RING_BYTES}-byte buffer");
-            return;
-        }
-        pointer.write_bytes(0, RING_BYTES);
-        core::slice::from_raw_parts_mut(pointer, RING_BYTES)
+    if initialize_buffer(buffer_ms) {
+        spawner
+            .spawn(receive(stack, source, port, buffer_ms).expect("speaker task is spawned once"));
+    }
+}
+
+fn initialize_buffer(buffer_ms: usize) -> bool {
+    let bytes = RING_BYTES + DISCARD_BYTES;
+    let Some(buffer) = crate::board::allocate_buffer(bytes, esp_alloc::MemoryCapability::External)
+    else {
+        log::error!("Room audio: no PSRAM for the {bytes}-byte buffer");
+        return false;
     };
-    let frames = |ms: usize| ms * speaker_stream::SAMPLE_RATE as usize / 1000;
-    let buffer = JitterBuffer::new(ring, frames(buffer_ms), frames(MAX_BUFFER_MS));
+    let (ring, discard) = Box::leak(buffer).split_at_mut(RING_BYTES);
+    let frames = |ms| ms * speaker_stream::SAMPLE_RATE as usize / 1000;
+    let buffer = RoomAudio {
+        jitter: JitterBuffer::new(ring, frames(buffer_ms), frames(MAX_BUFFER_MS)),
+        discard,
+    };
     critical_section::with(|cs| BUFFER.borrow_ref_mut(cs).replace(buffer));
-    spawner.spawn(receive(stack, source, port, buffer_ms).expect("speaker task is spawned once"));
+    true
 }
 
 #[embassy_executor::task]
 async fn receive(stack: Stack<'static>, source: Ipv4Addr, port: u16, buffer_ms: usize) {
     let mut rx_meta = [PacketMetadata::EMPTY; SOCKET_PACKETS];
-    let mut rx_bytes = [0; SOCKET_PACKETS * PACKET_BYTES];
+    let Some(mut rx_bytes) = crate::board::allocate_buffer(
+        SOCKET_PACKETS * PACKET_BYTES,
+        esp_alloc::MemoryCapability::External,
+    ) else {
+        log::error!("Room audio: no PSRAM for the UDP queue");
+        return;
+    };
     let mut tx_meta = [PacketMetadata::EMPTY; 1];
     let mut tx_bytes = [0; 16];
     let mut socket = UdpSocket::new(
@@ -153,8 +179,10 @@ async fn receive(stack: Stack<'static>, source: Ipv4Addr, port: u16, buffer_ms: 
                     return false;
                 };
                 critical_section::with(|cs| {
-                    if let Some(buffer) = BUFFER.borrow_ref_mut(cs).as_mut() {
-                        buffer.write(&packet);
+                    if !crate::intercom_audio::speaker_muted()
+                        && let Some(buffer) = BUFFER.borrow_ref_mut(cs).as_mut()
+                    {
+                        buffer.jitter.write(&packet);
                     }
                 });
                 true

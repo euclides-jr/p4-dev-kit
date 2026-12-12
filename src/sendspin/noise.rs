@@ -6,7 +6,7 @@ use core::fmt::Write;
 use embassy_futures::select::{Either3, select3};
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
-use embedded_io_async::{Read as _, Write as _};
+use embedded_io_async::Read as _;
 use esp_hal::rng::Rng;
 use serde::Deserialize;
 use snow::{
@@ -17,6 +17,7 @@ use snow::{
 };
 
 use super::{controller, pcm};
+use crate::websocket::{FixedText, send_frame_timed};
 
 const SUITE: &str = "25519_ChaChaPoly_SHA256";
 const SENTINEL_ID: &str = "GFsV9tLaSQm9HcFWpKsgYQOr7wFTvNUtkmFwuVz3zoo";
@@ -125,16 +126,13 @@ pub(super) async fn handshake(
     let client_id = core::str::from_utf8(&client_id).unwrap();
     log::info!("Sendspin client ID: {}", client_id);
 
-    let mut message = super::Header {
-        bytes: [0; 256],
-        len: 0,
-    };
+    let mut message = FixedText::new();
     write!(message, "{{\"type\":\"client/init\",\"payload\":{{\"client_id\":\"{client_id}\",\"version\":1,\"suite\":\"{SUITE}\"}}}}")
         .map_err(|_| "client/init size")?;
     let mut prologue = [0; 768];
-    let init_len = message.len;
-    prologue[..init_len].copy_from_slice(&message.bytes[..init_len]);
-    send_frame(socket, 1, &mut message.bytes[..init_len]).await?;
+    let init_len = message.as_bytes().len();
+    prologue[..init_len].copy_from_slice(message.as_bytes());
+    send_frame(socket, 1, message.as_bytes_mut()).await?;
     let len = receive(socket, 1, &mut prologue[init_len..]).await?;
     let prologue = &prologue[..init_len + len];
     let init: Envelope<'_, ServerInit<'_>> =
@@ -195,13 +193,13 @@ pub(super) async fn handshake(
         .encode_slice(&ciphertext[..len], &mut encoded)
         .map_err(|_| "Noise reply encoding")?;
     let encoded = core::str::from_utf8(&encoded[..len]).unwrap();
-    message.len = 0;
+    message.clear();
     write!(
         message,
         "{{\"type\":\"noise/handshake\",\"payload\":{{\"data\":\"{encoded}\"}}}}"
     )
     .map_err(|_| "Noise reply size")?;
-    send_frame(socket, 1, &mut message.bytes[..message.len]).await?;
+    send_frame(socket, 1, message.as_bytes_mut()).await?;
 
     let mut transport = noise
         .into_transport_mode()
@@ -917,39 +915,6 @@ async fn send_frame(
     .await
     .map_err(|_| "WebSocket send timed out")?
     .map(|_| ())
-}
-
-async fn send_frame_timed(
-    socket: &mut TcpSocket<'_>,
-    opcode: u8,
-    data: &mut [u8],
-) -> Result<i64, &'static str> {
-    let mut header = [0; 8];
-    header[0] = 0x80 | opcode;
-    let mask_offset = if data.len() < 126 {
-        header[1] = 0x80 | data.len() as u8;
-        2
-    } else {
-        header[1] = 0xfe;
-        header[2..4].copy_from_slice(&(data.len() as u16).to_be_bytes());
-        4
-    };
-    let mask = &mut header[mask_offset..mask_offset + 4];
-    Rng::new().read(mask);
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte ^= mask[index % 4];
-    }
-    socket.wait_write_ready().await;
-    let written_at = Instant::now().as_micros() as i64;
-    socket
-        .write_all(&header[..mask_offset + 4])
-        .await
-        .map_err(|_| "WebSocket frame write")?;
-    socket
-        .write_all(data)
-        .await
-        .map_err(|_| "WebSocket payload write")?;
-    Ok(written_at)
 }
 
 async fn receive(

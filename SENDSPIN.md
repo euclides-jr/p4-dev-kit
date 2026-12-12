@@ -14,6 +14,22 @@ Reuse the key on subsequent builds. It is embedded in the firmware, so keep the 
 
 The touchscreen sends Previous, Play/Pause, and Next to the current Music Assistant group. Controls become available when Music Assistant activates the Sendspin controller role and advertises the applicable commands. The center icon follows the group’s playback state.
 
+## Music Assistant library
+
+The **Library** tab browses artists, albums, tracks, playlists, and folders over the Music Assistant API on LAN port 8095. Create a long-lived token with `library.read` access in Music Assistant, then set `MUSIC_ASSISTANT_TOKEN` in the build environment before building and flashing. Set `MUSIC_ASSISTANT_IP` if the library is served from a different host than `SENDSPIN_SERVER_IP`.
+
+Select **Folders** to open a provider and browse its directories. **Back** returns to the previous folder and page.
+
+The play button starts a track or replaces the queue with the tracks directly
+inside a folder with no subfolders. Playback targets
+`MUSIC_ASSISTANT_PLAYER_ID`, which is set to the P4’s Music Assistant player in
+`.cargo/config.toml`. Playback also requires `queues.read` and `queues.control`
+access.
+
+The token is embedded in the firmware and sent over HTTP on the local network. Keep the token and firmware private.
+
+## Playback timing
+
 The queue retains server timestamps until rendering. The clock filter estimates offset and drift from timestamped probes. I²S descriptor progress determines the local presentation schedule, which inserts silence or trims late samples at discontinuities and interpolates small frame corrections during playback. Stream end, a full clear, and disconnect discard queued audio and stop I²S output. A timestamped clear keeps the queued prefix before that timestamp. Samples already submitted to I²S can take up to about 80 ms to play after a timestamped clear.
 
 The codec uses a 12.288 MHz MCLK (256 Fs). At 48 kHz the PCM stream uses 192,000 bytes per second before transport overhead.

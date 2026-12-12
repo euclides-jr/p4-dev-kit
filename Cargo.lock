@@ -4301,6 +4301,7 @@ dependencies = [
  "esp-storage",
  "esp32p4",
  "i-slint-renderer-software",
+ "jiff",
  "log",
  "micropb",
  "rtos-trace",

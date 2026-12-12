@@ -43,6 +43,30 @@ mod board;
 #[path = "../sendspin.rs"]
 mod sendspin;
 
+#[path = "../lan_http.rs"]
+mod lan_http;
+
+#[path = "../intercom_audio.rs"]
+mod intercom_audio;
+
+#[path = "../intercom_mute_wire.rs"]
+mod intercom_mute_wire;
+
+#[path = "../intercom.rs"]
+mod intercom;
+
+#[path = "../music_library.rs"]
+mod music_library;
+
+#[path = "../home_assistant.rs"]
+mod home_assistant;
+
+#[path = "../websocket.rs"]
+mod websocket;
+
+#[path = "../wall_clock.rs"]
+mod wall_clock;
+
 #[path = "../wifi.rs"]
 mod wifi;
 

@@ -23,4 +23,13 @@ REMOTE_LOG_PORT = "5514"
 # microphone to its bind address, room audio from it on UDP 5516.
 MIC_STREAM_IP = "192.168.178.25"
 MIC_STREAM_PORT = "5521"
+INTERCOM_DEVICE_ID = "p4-dev-kit"
+INTERCOM_AUDIO_CONTROL_PORT = "5523"
 SPEAKER_STREAM_SOURCE = "192.168.178.25"
+# Music Assistant player registered for this P4.
+MUSIC_ASSISTANT_PLAYER_ID = "up63403e3d"
+# Home Assistant LAN endpoint. Supply HOME_ASSISTANT_TOKEN in the build environment.
+HOME_ASSISTANT_IP = "192.168.178.25"
+# Wall clock source and Europe/Berlin daylight-saving rules (POSIX TZ format).
+NTP_SERVER = "time.cloudflare.com"
+CLOCK_TZ = "CET-1CEST,M3.5.0,M10.5.0/3"

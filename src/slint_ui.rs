@@ -1,14 +1,24 @@
-//! Presentation of the Sendspin transport controls, now-playing metadata and
-//! group volume.
-use alloc::rc::Rc;
+//! Presentation of the player, timer, lights, library, and phone tabs.
+use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, fmt::Write};
+use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{
+    home_assistant::{self, Connection, LightState, Snapshot},
     sendspin::controller::{self, Command, Track},
     timer::Countdown,
+    wall_clock, wifi,
 };
 
 slint::include_modules!();
+
+#[path = "library_ui.rs"]
+mod library_ui;
+#[path = "phone_ui.rs"]
+mod phone_ui;
+
+use library_ui::LibraryUi;
+use phone_ui::PhoneUi;
 
 pub struct Ui {
     screen: PlayerScreen,
@@ -18,6 +28,11 @@ pub struct Ui {
     shown_second: Option<i64>,
     timer: Rc<RefCell<Countdown>>,
     shown_timer_second: Option<u64>,
+    shown_lights: Option<Snapshot>,
+    library: LibraryUi,
+    phone: PhoneUi,
+    timezone: TimeZone,
+    shown_clock_minute: Option<i64>,
 }
 
 impl Ui {
@@ -52,13 +67,26 @@ impl Ui {
             crate::alarm::stop();
             log::info!("Timer alarm stopped");
         });
+        screen.on_light_toggle(|index| {
+            if let Ok(index) = usize::try_from(index) {
+                home_assistant::request_toggle(index);
+            }
+        });
         Self {
+            library: LibraryUi::new(&screen),
+            phone: PhoneUi::new(&screen),
             screen,
             track: Track::EMPTY,
             track_generation: u32::MAX,
             shown_second: None,
             timer,
             shown_timer_second: None,
+            shown_lights: None,
+            timezone: TimeZone::posix(env!("CLOCK_TZ")).unwrap_or_else(|error| {
+                log::warn!("Invalid CLOCK_TZ, using UTC: {error}");
+                TimeZone::UTC
+            }),
+            shown_clock_minute: None,
         }
     }
 
@@ -101,6 +129,71 @@ impl Ui {
         });
         self.update_progress(state.connected);
         self.update_timer();
+        self.update_lights();
+        self.update_status();
+        self.library.update();
+        self.phone.update(&self.screen);
+    }
+
+    fn update_status(&mut self) {
+        let connected = wifi::is_connected();
+        if self.screen.get_wifi_connected() != connected {
+            self.screen.set_wifi_connected(connected);
+        }
+        let Some(minute) = wall_clock::unix_minute() else {
+            return;
+        };
+        if self.shown_clock_minute == Some(minute) {
+            return;
+        }
+        let Ok(timestamp) = Timestamp::from_second(minute * 60) else {
+            return;
+        };
+        let local = self.timezone.to_datetime(timestamp);
+        let mut text = ClockText::default();
+        let _ = write!(text, "{:02}:{:02}", local.hour(), local.minute());
+        self.screen.set_current_time(text.as_str().into());
+        self.shown_clock_minute = Some(minute);
+    }
+
+    fn update_lights(&mut self) {
+        let snapshot = home_assistant::snapshot();
+        if self.shown_lights == Some(snapshot) {
+            return;
+        }
+        let status = match snapshot.connection {
+            Connection::Unconfigured => "Set HOME_ASSISTANT_TOKEN to connect",
+            Connection::Connecting => "Connecting to Home Assistant…",
+            Connection::Ready => "Home Assistant",
+            Connection::AuthRejected => "Home Assistant rejected the token",
+            Connection::ControlFailed => "Home Assistant could not change a light",
+        };
+        let screen = &self.screen;
+        set_text(screen.get_lights_status(), status, |text| {
+            screen.set_lights_status(text)
+        });
+        if self
+            .shown_lights
+            .is_none_or(|shown| shown.states != snapshot.states)
+        {
+            let tiles = home_assistant::LIGHTS
+                .iter()
+                .zip(snapshot.states)
+                .map(|((_, label), state)| LightTileState {
+                    label: (*label).into(),
+                    state: match state {
+                        LightState::On => "On",
+                        LightState::Off => "Off",
+                        LightState::Unavailable => "Unavailable",
+                    }
+                    .into(),
+                    is_on: state == LightState::On,
+                    available: state != LightState::Unavailable,
+                })
+                .collect::<Vec<_>>();
+            screen.set_lights(tiles.as_slice().into());
+        }
+        self.shown_lights = Some(snapshot);
     }
 
     fn update_timer(&mut self) {

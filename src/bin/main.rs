@@ -16,6 +16,9 @@ mod slint_platform;
 #[path = "../slint_ui.rs"]
 mod slint_ui;
 
+#[path = "../timer.rs"]
+mod timer;
+
 #[path = "../usb_host.rs"]
 mod usb_host;
 
@@ -27,6 +30,9 @@ mod perf;
 
 #[path = "../audio.rs"]
 mod audio;
+
+#[path = "../alarm.rs"]
+mod alarm;
 
 #[path = "../app.rs"]
 mod app;
@@ -44,10 +50,10 @@ mod wifi;
 mod crash;
 #[path = "../log_line.rs"]
 mod log_line;
-#[path = "../remote_log.rs"]
-mod remote_log;
 #[path = "../mic.rs"]
 mod mic;
+#[path = "../remote_log.rs"]
+mod remote_log;
 #[path = "../speaker.rs"]
 mod speaker;
 #[path = "../stack.rs"]

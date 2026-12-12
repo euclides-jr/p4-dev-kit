@@ -44,9 +44,7 @@ async fn probe(stack: Stack<'static>, address: Ipv4Addr) {
     };
     stack.wait_config_up().await;
     let Some(identity) = noise::identity() else {
-        log::info!(
-            "Set SENDSPIN_IDENTITY_KEY to a base64url-encoded 32-byte private key"
-        );
+        log::info!("Set SENDSPIN_IDENTITY_KEY to a base64url-encoded 32-byte private key");
         return;
     };
     // Retain Music Assistant's volume and mute across transport/session failures.

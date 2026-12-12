@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
@@ -8,6 +9,11 @@ use esp_hal::{
 pub struct Gt911(u8);
 
 pub static EVENTS: Channel<CriticalSectionRawMutex, Sample, 16> = Channel::new();
+static WAKE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn wake() {
+    WAKE_REQUESTED.store(true, Ordering::Release);
+}
 
 const BACKLIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEVICE_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -93,6 +99,9 @@ pub async fn run(mut touch: Option<Gt911>, i2c: I2c<'static, Blocking>, mut back
     let mut last = Sample::Released;
     let mut previous_error = None;
     loop {
+        if WAKE_REQUESTED.swap(false, Ordering::AcqRel) {
+            idle_deadline = Instant::now() + BACKLIGHT_IDLE_TIMEOUT;
+        }
         if touch.is_none() && Instant::now() >= touch_retry_at {
             touch = Gt911::detect_async(&mut i2c).await;
             if touch.is_some() {

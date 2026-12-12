@@ -1,8 +1,12 @@
 //! Presentation of the Sendspin transport controls, now-playing metadata and
 //! group volume.
-use core::fmt::Write;
+use alloc::rc::Rc;
+use core::{cell::RefCell, fmt::Write};
 
-use crate::sendspin::controller::{self, Command, Track};
+use crate::{
+    sendspin::controller::{self, Command, Track},
+    timer::Countdown,
+};
 
 slint::include_modules!();
 
@@ -12,6 +16,8 @@ pub struct Ui {
     track_generation: u32,
     /// Second of playback last shown, so text redraws once a second.
     shown_second: Option<i64>,
+    timer: Rc<RefCell<Countdown>>,
+    shown_timer_second: Option<u64>,
 }
 
 impl Ui {
@@ -20,11 +26,39 @@ impl Ui {
         screen.on_previous_track(|| controller::request(Command::Previous));
         screen.on_next_track(|| controller::request(Command::Next));
         screen.on_volume_changed(|volume| controller::request_volume(volume.clamp(0, 100) as u8));
+        let timer = Rc::new(RefCell::new(Countdown::new()));
+        let adjust_timer = timer.clone();
+        screen.on_timer_adjust(move |seconds| {
+            crate::alarm::stop();
+            adjust_timer.borrow_mut().adjust(seconds);
+        });
+        let toggle_timer = timer.clone();
+        screen.on_timer_toggle(move || {
+            let mut timer = toggle_timer.borrow_mut();
+            let was_complete = timer.complete;
+            timer.toggle(now_ms());
+            if timer.complete && !was_complete {
+                crate::alarm::start();
+                log::info!("Timer alarm started");
+                crate::gt911::wake();
+            }
+        });
+        let reset_timer = timer.clone();
+        screen.on_timer_reset(move || {
+            crate::alarm::stop();
+            reset_timer.borrow_mut().reset();
+        });
+        screen.on_timer_stop_alarm(|| {
+            crate::alarm::stop();
+            log::info!("Timer alarm stopped");
+        });
         Self {
             screen,
             track: Track::EMPTY,
             track_generation: u32::MAX,
             shown_second: None,
+            timer,
+            shown_timer_second: None,
         }
     }
 
@@ -66,6 +100,32 @@ impl Ui {
             screen.set_subtitle(text)
         });
         self.update_progress(state.connected);
+        self.update_timer();
+    }
+
+    fn update_timer(&mut self) {
+        let mut timer = self.timer.borrow_mut();
+        let was_complete = timer.complete;
+        let remaining = timer.remaining(now_ms());
+        if timer.complete && !was_complete {
+            self.screen.set_active_tab(1);
+            crate::alarm::start();
+            log::info!("Timer alarm started");
+        }
+        if crate::alarm::active() {
+            crate::gt911::wake();
+        }
+        let seconds = remaining.div_ceil(1000);
+        self.screen.set_timer_alarm(crate::alarm::active());
+        self.screen.set_timer_running(timer.deadline.is_some());
+        self.screen.set_timer_complete(timer.complete);
+        self.screen.set_timer_can_start(remaining != 0);
+        if self.shown_timer_second != Some(seconds) {
+            self.shown_timer_second = Some(seconds);
+            let mut text = ClockText::default();
+            let _ = write!(text, "{:02}:{:02}", seconds / 60, seconds % 60);
+            self.screen.set_timer_time(text.as_str().into());
+        }
     }
 
     fn update_progress(&mut self, connected: bool) {
@@ -139,4 +199,8 @@ fn clock_text(milliseconds: i64) -> ClockText {
         write!(text, "{minutes}:{seconds:02}")
     };
     text
+}
+
+fn now_ms() -> u64 {
+    embassy_time::Instant::now().as_millis()
 }

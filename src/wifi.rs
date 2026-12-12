@@ -178,9 +178,20 @@ impl Hosted {
     }
 
     fn handle_event(&mut self) {
-        match self.message.payload {
-            Some(Payload::EventStaConnected(_)) => self.associated = true,
-            Some(Payload::EventStaDisconnected(_)) => self.associated = false,
+        match &self.message.payload {
+            Some(Payload::EventStaConnected(_)) => {
+                log::info!("Wi-Fi associated");
+                self.associated = true;
+            }
+            Some(Payload::EventStaDisconnected(event)) => {
+                // Reason codes are IEEE 802.11 / esp_wifi `wifi_err_reason_t`.
+                log::warn!(
+                    "Wi-Fi disassociated: reason={} rssi={}",
+                    event.sta_disconnected.reason,
+                    event.sta_disconnected.rssi
+                );
+                self.associated = false;
+            }
             _ => {}
         }
     }
@@ -342,8 +353,21 @@ impl Hosted {
     ) -> Result<(), Error> {
         let mut tx = Aligned::<A4, _>([0; FRAME]);
         let mut reconnect = embassy_time::Instant::now();
+        // Transport health, logged on serial so it survives a dead network.
+        let (mut loops, mut rx_frames, mut tx_frames) = (0u32, 0u32, 0u32);
+        let mut report_at = embassy_time::Instant::now() + Duration::from_secs(10);
         loop {
+            loops = loops.wrapping_add(1);
+            if embassy_time::Instant::now() >= report_at {
+                log::info!(
+                    "Wi-Fi link: loops={loops} rx_frames={rx_frames} tx_frames={tx_frames} associated={}",
+                    self.associated
+                );
+                (loops, rx_frames, tx_frames) = (0, 0, 0);
+                report_at += Duration::from_secs(10);
+            }
             if !self.associated && embassy_time::Instant::now() >= reconnect {
+                log::info!("Wi-Fi reconnecting");
                 if let Err(error) = self
                     .command(
                         rx,
@@ -385,6 +409,7 @@ impl Hosted {
             let mut active = false;
             for (interface, payload) in frames {
                 active = true;
+                rx_frames = rx_frames.wrapping_add(1);
                 if decode_rpc(interface, payload, &mut self.message) {
                     self.handle_event();
                 } else if interface == 1 && self.associated && payload.len() <= MTU {
@@ -404,6 +429,7 @@ impl Hosted {
             });
             if let Some(packet) = runner.try_tx_buf() {
                 active = true;
+                tx_frames = tx_frames.wrapping_add(1);
                 let result = if self.associated {
                     let frame: &mut [u8] = &mut *tx;
                     let len = HEADER + packet.len();

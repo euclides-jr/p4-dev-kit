@@ -116,8 +116,8 @@ impl ResetCause {
         match reason {
             Some(CoreSw | Cpu0Sw) if panicked => Self::Panic,
             Some(
-                CoreMwdt0 | CoreMwdt1 | CoreRtcWdt | Cpu0Mwdt0 | Cpu0Mwdt1 | Cpu0RtcWdt
-                | SysRtcWdt | SysSuperWdt,
+                CoreMwdt0 | CoreMwdt1 | CoreRtcWdt | Cpu0Mwdt0 | Cpu0Mwdt1 | Cpu0RtcWdt | SysRtcWdt
+                | SysSuperWdt,
             ) => Self::Watchdog,
             Some(SysBrownOut) => Self::Brownout,
             Some(ChipPowerOn) | None => Self::PowerOn,

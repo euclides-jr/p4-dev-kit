@@ -9,6 +9,8 @@ use esp_hal::{
     time::Rate,
 };
 
+/// ES8311 register 0x16 ADC scale: +6 dB per step.
+const MIC_ADC_SCALE: u8 = 6;
 const CODEC_ADDRESS: u8 = 0x18;
 use crate::sendspin::SAMPLE_RATE;
 const MCLK_HZ: u32 = SAMPLE_RATE * 256;
@@ -65,8 +67,13 @@ impl Audio {
             &mut Delay::new(),
         )?;
         codec.microphone_config(bus, false)?;
-        // Match the esp-player workaround. The crate's shifted gain writes ADC mute bits.
-        bus.write(CODEC_ADDRESS, &[0x16, 4]).map_err(Error::I2c)?;
+        // ADC digital scale, 0..=7 in 6 dB steps (the crate's shifted gain
+        // writes ADC mute bits). The analog PGA is already at its 30 dB
+        // maximum. 6 = +36 dB puts close speech near -26 dBFS RMS; +42 dB
+        // would leave too little headroom for speaker echo during calls,
+        // which the bridge's echo canceller cannot remove once clipped.
+        bus.write(CODEC_ADDRESS, &[0x16, MIC_ADC_SCALE])
+            .map_err(Error::I2c)?;
         // ES8311 DAC volume is -95.5 + register * 0.5 dB. Keep unity
         // gain here; Sendspin applies volume and mute to PCM samples.
         bus.write(CODEC_ADDRESS, &[0x32, 0xbf])
@@ -247,6 +254,7 @@ pub async fn playback(
     const SIZE: usize = CHUNK * 8;
     let mut buffer = esp_hal::dma_tx_stream_buffer!(SIZE, CHUNK);
     let heartbeat = &crate::watchdog::AUDIO;
+    let mut alarm_tone = crate::alarm::Tone::new();
     loop {
         heartbeat.beat();
         let status = pcm::status();
@@ -254,7 +262,7 @@ pub async fn playback(
         let music_due = |status: &pcm::Status, now: i64| {
             status.first_time.is_some_and(|first| first <= now + 2_000)
         };
-        if !always_on && !music_due(&status, now) {
+        if !always_on && !music_due(&status, now) && !crate::alarm::active() {
             Timer::after_millis(1).await;
             continue;
         }
@@ -267,6 +275,7 @@ pub async fn playback(
             for chunk in target.as_chunks_mut::<CHUNK>().0 {
                 pcm::render(chunk, next_play_at);
                 crate::speaker::mix(chunk);
+                alarm_tone.mix(chunk, crate::alarm::active());
                 next_play_at += CHUNK_US;
             }
             target.len()
@@ -304,7 +313,12 @@ pub async fn playback(
             let now = Instant::now().as_micros() as i64;
             max_poll_gap = max_poll_gap.max(now - last_poll);
             if always_on {
-                if music_due(&current, now) || crate::speaker::is_playing() {
+                // The queue head is the next sample to render, which runs
+                // ahead of `now` by the DMA depth (~80 ms) while playing.
+                let music_audible = current
+                    .first_time
+                    .is_some_and(|first| first <= now + 1_000_000);
+                if music_audible || crate::speaker::is_playing() || crate::alarm::active() {
                     audible_at = now;
                     amplifier.set_high();
                 } else if now - audible_at > AMPLIFIER_HOLD_US {
@@ -367,6 +381,7 @@ pub async fn playback(
                         for chunk in target[..count].as_chunks_mut::<CHUNK>().0 {
                             pcm::render(chunk, next_play_at);
                             crate::speaker::mix(chunk);
+                            alarm_tone.mix(chunk, crate::alarm::active());
                             next_play_at += CHUNK_US;
                             // Sample one descriptor per report after volume and mute.
                             if measure_peak {

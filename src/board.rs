@@ -151,9 +151,8 @@ pub async fn run(spawner: Spawner) -> ! {
             crate::mic::provide(rx);
             let always_on = crate::audio::intercom_enabled();
             spawner.spawn(crate::audio::log_playback().expect("spawn audio logger once"));
-            audio_spawner.spawn(
-                crate::audio::playback(tx, amplifier, always_on).expect("spawn audio once"),
-            );
+            audio_spawner
+                .spawn(crate::audio::playback(tx, amplifier, always_on).expect("spawn audio once"));
         } else {
             log::info!("Sendspin: unable to allocate playback buffers");
         }

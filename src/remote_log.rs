@@ -54,8 +54,7 @@ struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() <= log::max_level()
-            && (metadata.level() <= log::Level::Warn
-                || metadata.target().starts_with("p4_dev_kit"))
+            && (metadata.level() <= log::Level::Warn || metadata.target().starts_with("p4_dev_kit"))
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -160,11 +159,7 @@ fn metrics() {
     let internal_min = crate::watchdog::internal_min_free().unwrap_or(internal as u32);
     let psram = esp_alloc::HEAP.free_caps(External.into());
     let stack_unused = crate::stack::unused_bytes();
-    let pcm_queued = if pcm::enabled() {
-        pcm::status().len
-    } else {
-        0
-    };
+    let pcm_queued = if pcm::enabled() { pcm::status().len } else { 0 };
     let (mic_sent, mic_dropped, mic_restarts) = crate::mic::diagnostics();
     if let Some(speaker) = crate::speaker::diagnostics() {
         let stats = speaker.stats;

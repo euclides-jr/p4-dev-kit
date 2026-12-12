@@ -29,6 +29,57 @@ component TransportButton inherits Rectangle {
     }
 }
 
+component SidebarTab inherits Rectangle {
+    in property <image> icon;
+    in property <bool> selected: false;
+    in property <string> label;
+    callback activated();
+    width: 96px;
+    height: 96px;
+    border-radius: 24px;
+    background: root.selected ? #273c49 : (tab-touch.pressed ? #273344 : transparent);
+    Image {
+        width: 46px;
+        height: 46px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.selected ? #68cdbd : #9eb0c6;
+    }
+    tab-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.activated(); }
+    }
+}
+
+component TimerButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback activated();
+    width: 176px;
+    height: 72px;
+    border-radius: 24px;
+    background: !root.enabled ? #202a39 : root.primary ? (timer-touch.pressed ? #8fddd0 : #68cdbd) : (timer-touch.pressed ? #384759 : #273344);
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: !root.enabled ? #758197 : root.primary ? #101e27 : #ecf4ff;
+        font-size: 25px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    timer-touch := TouchArea {
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.activated(); }
+    }
+}
+
 export component PlayerScreen inherits Window {
     in property <bool> playing: false;
     in property <bool> can-toggle: false;
@@ -54,14 +105,25 @@ export component PlayerScreen inherits Window {
     callback previous-track();
     callback next-track();
     callback volume-changed(int);
+    in-out property <int> active-tab: 0;
+    in property <string> timer-time: "05:00";
+    in property <bool> timer-running: false;
+    in property <bool> timer-complete: false;
+    in property <bool> timer-alarm: false;
+    in property <bool> timer-can-start: true;
+    callback timer-adjust(int);
+    callback timer-toggle();
+    callback timer-reset();
+    callback timer-stop-alarm();
 
     width: 1280px;
     height: 720px;
     background: #101722;
 
     Rectangle {
-        x: (parent.width - self.width) / 2;
+        x: (parent.width - 128px - self.width) / 2;
         y: (parent.height - self.height) / 2;
+        visible: root.active-tab == 0;
         width: 720px;
         height: 576px;
         border-radius: 44px;
@@ -237,6 +299,124 @@ export component PlayerScreen inherits Window {
             moved => {
                 root.set-volume-at(self.mouse-x - 22px);
             }
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - 128px - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 720px;
+        height: 576px;
+        visible: root.active-tab == 1;
+        border-radius: 44px;
+        background: #172231;
+        border-width: 2px;
+        border-color: #27364a;
+
+        Text {
+            y: 38px;
+            width: parent.width;
+            height: 50px;
+            text: "Timer";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 32px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        Text {
+            y: 108px;
+            width: parent.width;
+            height: 132px;
+            text: root.timer-time;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 112px;
+            font-weight: 700;
+            color: root.timer-complete ? #68cdbd : #edf5ff;
+        }
+        Text {
+            y: 240px;
+            width: parent.width;
+            height: 42px;
+            text: root.timer-complete ? "Time is up" : root.timer-running ? "Counting down" : "Set duration";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 25px;
+            color: #9eb0c6;
+        }
+        TimerButton {
+            x: 75px;
+            y: 316px;
+            width: 130px;
+            label: "−1 min";
+            enabled: !root.timer-running;
+            activated => { root.timer-adjust(-60); }
+        }
+        TimerButton {
+            x: 220px;
+            y: 316px;
+            width: 130px;
+            label: "−10 sec";
+            enabled: !root.timer-running;
+            activated => { root.timer-adjust(-10); }
+        }
+        TimerButton {
+            x: 370px;
+            y: 316px;
+            width: 130px;
+            label: "+10 sec";
+            enabled: !root.timer-running;
+            activated => { root.timer-adjust(10); }
+        }
+        TimerButton {
+            x: 515px;
+            y: 316px;
+            width: 130px;
+            label: "+1 min";
+            enabled: !root.timer-running;
+            activated => { root.timer-adjust(60); }
+        }
+        TimerButton {
+            x: 165px;
+            y: 440px;
+            label: root.timer-alarm ? "Stop sound" : root.timer-running ? "Pause" : "Start";
+            primary: true;
+            enabled: root.timer-alarm || root.timer-running || root.timer-can-start;
+            activated => {
+                if root.timer-alarm { root.timer-stop-alarm(); }
+                else { root.timer-toggle(); }
+            }
+        }
+        TimerButton {
+            x: parent.width - self.width - 165px;
+            y: 440px;
+            label: "Reset";
+            activated => { root.timer-reset(); }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - self.width;
+        width: 128px;
+        height: parent.height;
+        background: #172231;
+        Rectangle { x: 0px; y: 0px; width: 2px; height: parent.height; background: #27364a; }
+        SidebarTab {
+            x: 16px;
+            y: 40px;
+            icon: @image-url("icons/music.png");
+            label: "Music";
+            selected: root.active-tab == 0;
+            activated => { root.active-tab = 0; }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 152px;
+            icon: @image-url("icons/clock.png");
+            label: "Timer";
+            selected: root.active-tab == 1;
+            activated => { root.active-tab = 1; }
         }
     }
 

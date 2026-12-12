@@ -608,9 +608,7 @@ pub(super) async fn run_session(
                         .await?;
                     }
                     if active {
-                        log::info!(
-                            "Sendspin server activated the 48 kHz stereo PCM player role"
-                        );
+                        log::info!("Sendspin server activated the 48 kHz stereo PCM player role");
                     } else {
                         log::info!("Sendspin connected, waiting for player activation");
                     }
@@ -644,17 +642,16 @@ pub(super) async fn run_session(
                         "Sendspin metadata: title={:?} artist={:?} progress={:?}",
                         metadata.title.as_deref().unwrap_or(""),
                         metadata.artist.as_deref().unwrap_or(""),
-                        metadata
-                            .progress
-                            .as_ref()
-                            .map(|p| (p.track_progress, p.track_duration, p.playback_speed)),
+                        metadata.progress.as_ref().map(|p| (
+                            p.track_progress,
+                            p.track_duration,
+                            p.playback_speed
+                        )),
                     );
                     controller::set_track(
                         controller::Track {
                             title: controller::Text::new(metadata.title.as_deref().unwrap_or("")),
-                            artist: controller::Text::new(
-                                metadata.artist.as_deref().unwrap_or(""),
-                            ),
+                            artist: controller::Text::new(metadata.artist.as_deref().unwrap_or("")),
                             progress: metadata.progress.map(|progress| controller::Progress {
                                 anchor_us: effective,
                                 position_ms: progress.track_progress,

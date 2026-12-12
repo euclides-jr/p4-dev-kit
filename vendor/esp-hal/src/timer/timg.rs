@@ -652,7 +652,7 @@ where
                 w.wdt_stg3().bits(MwdtStageAction::Off as u8)
             });
 
-            #[cfg(any(esp32c2, esp32c3, esp32c6))]
+            #[cfg(any(esp32c2, esp32c3, esp32c6, esp32p4))]
             reg_block
                 .wdtconfig0()
                 .modify(|_, w| w.wdt_conf_update_en().set_bit());
@@ -731,7 +731,7 @@ where
 
         config_register.write(|w| unsafe { w.hold().bits(timeout) });
 
-        #[cfg(any(esp32c2, esp32c3, esp32c6))]
+        #[cfg(any(esp32c2, esp32c3, esp32c6, esp32p4))]
         reg_block
             .wdtconfig0()
             .modify(|_, w| w.wdt_conf_update_en().set_bit());
@@ -758,6 +758,12 @@ where
                 MwdtStage::Stage3 => w.wdt_stg3().bits(action as u8),
             }
         });
+
+        // The P4 only applies WDTCONFIG writes once they are latched.
+        #[cfg(esp32p4)]
+        reg_block
+            .wdtconfig0()
+            .modify(|_, w| w.wdt_conf_update_en().set_bit());
 
         self.set_write_protection(true);
     }

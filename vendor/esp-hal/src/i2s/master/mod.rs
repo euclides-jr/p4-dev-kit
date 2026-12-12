@@ -1526,6 +1526,19 @@ where
     data_format: DataFormat,
 }
 
+impl<'d> I2sRx<'d, Async> {
+    /// Converts the receiver to polling mode and releases its DMA interrupt.
+    pub fn into_blocking(self) -> I2sRx<'d, Blocking> {
+        I2sRx {
+            i2s: self.i2s,
+            rx_channel: self.rx_channel.into_blocking(),
+            _guard: self._guard,
+            #[cfg(i2s_version = "1")]
+            data_format: self.data_format,
+        }
+    }
+}
+
 impl<Dm> core::fmt::Debug for I2sRx<'_, Dm>
 where
     Dm: DriverMode,

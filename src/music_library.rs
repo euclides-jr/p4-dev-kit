@@ -25,27 +25,17 @@ const FOLDER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
-    Artists,
     Albums,
-    Tracks,
     Playlists,
     Folders,
 }
 
 impl Category {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Artists,
-        Self::Albums,
-        Self::Tracks,
-        Self::Playlists,
-        Self::Folders,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::Albums, Self::Playlists, Self::Folders];
 
     fn command(self) -> &'static str {
         match self {
-            Self::Artists => "music/artists/library_items",
             Self::Albums => "music/albums/library_items",
-            Self::Tracks => "music/tracks/library_items",
             Self::Playlists => "music/playlists/library_items",
             Self::Folders => "music/browse",
         }
@@ -163,7 +153,6 @@ impl MediaItem {
             provider: self.provider,
         };
         let destination = match listing {
-            Listing::Library(Category::Artists) => Some(Listing::ArtistAlbums(id)),
             Listing::Library(Category::Albums) | Listing::ArtistAlbums(_) => {
                 Some(Listing::AlbumTracks(id))
             }
@@ -178,9 +167,7 @@ impl MediaItem {
                 Some(MediaType::Playlist) => Some(Listing::PlaylistTracks(id)),
                 Some(MediaType::Track | MediaType::Other) | None => None,
             },
-            Listing::Library(Category::Tracks)
-            | Listing::AlbumTracks(_)
-            | Listing::PlaylistTracks(_) => None,
+            Listing::AlbumTracks(_) | Listing::PlaylistTracks(_) => None,
         };
         let subtitle = if self.media_type == Some(MediaType::Folder) {
             "Folder".into()

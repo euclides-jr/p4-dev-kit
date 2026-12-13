@@ -7,7 +7,7 @@ component TransportButton inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.label;
-    width: root.primary ? 168px : 112px;
+    width: root.primary ? 60px : 48px;
     height: self.width;
     border-radius: self.width / 2;
     background: !root.enabled ? #202a39 :
@@ -15,7 +15,7 @@ component TransportButton inherits Rectangle {
         (touch.pressed ? #384759 : #273344);
 
     Image {
-        width: root.primary ? 64px : 48px;
+        width: root.primary ? 28px : 24px;
         height: self.width;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -339,12 +339,11 @@ export component PlayerScreen inherits Window {
     in property <string> library-title: "Library";
     in property <string> library-status;
     in property <string> library-page;
-    in property <int> library-category: 1;
+    in property <int> library-category: 0;
     in property <bool> library-at-root: true;
     in property <bool> library-has-previous: false;
     in property <bool> library-has-next: false;
     in property <bool> library-can-retry: false;
-    callback library-open();
     callback library-select-category(int);
     callback library-select-row(int);
     callback library-play-row(int);
@@ -372,57 +371,59 @@ export component PlayerScreen inherits Window {
     height: 720px;
     background: #101722;
 
-    Rectangle {
-        x: (parent.width - 128px - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+    player := ListPanel {
+        area-width: parent.width - 128px;
+        area-height: parent.height;
+        y: parent.height - self.height - self.inset;
+        height: 84px;
         visible: root.active-tab == 0;
-        width: 720px;
-        height: 576px;
-        border-radius: 44px;
-        background: #172231;
-        border-width: 2px;
-        border-color: #27364a;
+        private property <length> metadata-width: 390px;
 
         Text {
-            x: 40px;
-            y: 36px;
-            width: parent.width - 80px;
-            height: 58px;
+            x: parent.inset;
+            y: root.has-progress ? 4px : root.subtitle == "" ? 24px : 10px;
+            width: parent.metadata-width;
+            height: 36px;
             text: root.track-title == root.glyph-coverage ? "" : root.track-title;
             overflow: elide;
-            horizontal-alignment: center;
             vertical-alignment: center;
-            font-size: 40px;
+            font-size: 22px;
             font-weight: 700;
             color: #edf5ff;
         }
-
         Text {
-            x: 40px;
-            y: 96px;
-            width: parent.width - 80px;
-            height: 40px;
+            x: parent.inset;
+            y: root.has-progress ? 30px : 42px;
+            width: parent.metadata-width;
+            height: 30px;
             text: root.subtitle;
             overflow: elide;
-            horizontal-alignment: center;
             vertical-alignment: center;
-            font-size: 26px;
+            font-size: 18px;
             color: #9eb0c6;
         }
+        if root.has-progress: Rectangle {
+            x: parent.inset;
+            y: 58px;
+            width: parent.metadata-width;
+            height: 22px;
 
-        if root.has-progress : Rectangle {
-            x: 60px;
-            y: 160px;
-            width: parent.width - 120px;
-            height: 64px;
-
+            Text {
+                x: 0px;
+                width: 60px;
+                height: parent.height;
+                text: root.elapsed;
+                vertical-alignment: center;
+                font-size: 16px;
+                color: #9eb0c6;
+            }
             Rectangle {
-                y: 0px;
-                width: parent.width;
-                height: 10px;
-                border-radius: 5px;
+                x: 64px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 128px;
+                height: 6px;
+                border-radius: 3px;
                 background: #273344;
-
                 Rectangle {
                     x: 0px;
                     width: parent.width * Math.clamp(root.progress, 0, 1);
@@ -431,53 +432,38 @@ export component PlayerScreen inherits Window {
                     background: #68cdbd;
                 }
             }
-
-            Text {
-                x: 0px;
-                y: 22px;
-                width: 160px;
-                height: 32px;
-                text: root.elapsed;
-                vertical-alignment: center;
-                font-size: 22px;
-                color: #9eb0c6;
-            }
-
             Text {
                 x: parent.width - self.width;
-                y: 22px;
-                width: 160px;
-                height: 32px;
+                width: 60px;
+                height: parent.height;
                 text: root.duration;
                 horizontal-alignment: right;
                 vertical-alignment: center;
-                font-size: 22px;
+                font-size: 16px;
                 color: #9eb0c6;
             }
         }
 
         TransportButton {
-            x: 90px;
-            y: 276px;
+            x: play-pause.x - self.width - 8px;
+            y: (parent.height - self.height) / 2;
             enabled: root.can-previous;
             label: "Previous track";
             icon: @image-url("icons/previous.png");
             activated => { root.previous-track(); }
         }
-
-        TransportButton {
+        play-pause := TransportButton {
             x: (parent.width - self.width) / 2;
-            y: 248px;
+            y: (parent.height - self.height) / 2;
             primary: true;
             enabled: root.can-toggle;
             label: root.playing ? "Pause" : "Play";
             icon: root.playing ? @image-url("icons/pause.png") : @image-url("icons/play.png");
             activated => { root.toggle-playback(); }
         }
-
         TransportButton {
-            x: parent.width - self.width - 90px;
-            y: 276px;
+            x: play-pause.x + play-pause.width + 8px;
+            y: (parent.height - self.height) / 2;
             enabled: root.can-next;
             label: "Next track";
             icon: @image-url("icons/next.png");
@@ -485,24 +471,22 @@ export component PlayerScreen inherits Window {
         }
 
         Text {
-            x: 40px;
-            y: 466px;
-            width: 100px;
+            x: volume-track.x - 62px;
+            y: (parent.height - self.height) / 2;
+            width: 44px;
             height: 44px;
             text: "Vol";
             vertical-alignment: center;
-            font-size: 26px;
+            font-size: 20px;
             color: root.can-volume ? #9eb0c6 : #50677c;
         }
-
         volume-track := Rectangle {
-            x: 150px;
-            y: 483px;
-            width: parent.width - 300px;
-            height: 10px;
-            border-radius: 5px;
+            x: parent.width - parent.inset - 244px;
+            y: (parent.height - self.height) / 2;
+            width: 180px;
+            height: 8px;
+            border-radius: 4px;
             background: #273344;
-
             Rectangle {
                 x: 0px;
                 width: parent.width * root.volume / 100;
@@ -511,45 +495,41 @@ export component PlayerScreen inherits Window {
                 background: root.can-volume ? #68cdbd : #50677c;
             }
         }
-
         Rectangle {
             x: volume-track.x + volume-track.width * root.volume / 100 - self.width / 2;
-            y: volume-track.y + (volume-track.height - self.height) / 2;
-            width: 44px;
-            height: 44px;
-            border-radius: 22px;
+            y: (parent.height - self.height) / 2;
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
             background: !root.can-volume ? #50677c : volume-area.pressed ? #8fddd0 : #ecf4ff;
         }
-
         Text {
-            x: parent.width - 140px;
-            y: 466px;
-            width: 100px;
+            x: parent.width - self.width - parent.inset;
+            y: (parent.height - self.height) / 2;
+            width: 48px;
             height: 44px;
             text: root.volume + "%";
             horizontal-alignment: right;
             vertical-alignment: center;
-            font-size: 26px;
+            font-size: 20px;
             color: root.can-volume ? #edf5ff : #50677c;
         }
-
-        // A tall touch target around the track; the knob follows the finger.
         volume-area := TouchArea {
-            x: volume-track.x - 22px;
-            y: volume-track.y - 35px;
-            width: volume-track.width + 44px;
-            height: 80px;
-            enabled: root.can-volume;
+            x: volume-track.x - 14px;
+            y: (parent.height - self.height) / 2;
+            width: volume-track.width + 28px;
+            height: 52px;
+            enabled: root.can-volume && root.active-tab == 0;
             accessible-role: slider;
             accessible-label: "Volume";
             accessible-value: root.volume;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down) {
-                    root.set-volume-at(self.mouse-x - 22px);
+                    root.set-volume-at(self.mouse-x - 14px);
                 }
             }
             moved => {
-                root.set-volume-at(self.mouse-x - 22px);
+                root.set-volume-at(self.mouse-x - 14px);
             }
         }
     }
@@ -681,18 +661,20 @@ export component PlayerScreen inherits Window {
         }
     }
 
-    if root.active-tab == 3: ListPanel {
+    if root.active-tab == 0: ListPanel {
         area-width: parent.width - 128px;
         area-height: parent.height;
+        height: player.y - self.y - 8px;
         private property <length> category-gap: 8px;
-        private property <length> category-width: (self.width - 2 * self.inset - 4 * self.category-gap) / 5;
-        private property <length> row-height: 70px;
+        private property <length> category-width: 128px;
+        private property <length> category-x: self.width - self.inset - 3 * self.category-width - 2 * self.category-gap;
+        private property <length> row-height: 64px;
         private property <length> row-gap: 4px;
 
         Text {
-            x: parent.inset;
-            y: parent.inset;
-            width: parent.width - 2 * parent.inset - (root.library-at-root ? 0px : 140px);
+            x: parent.inset + (root.library-at-root ? 0px : 108px);
+            y: parent.inset - 3px;
+            width: parent.category-x - self.x - 16px;
             height: 52px;
             text: root.library-title;
             overflow: elide;
@@ -702,16 +684,16 @@ export component PlayerScreen inherits Window {
             color: #edf5ff;
         }
         if !root.library-at-root: PanelButton {
-            x: parent.width - self.width - parent.inset;
+            x: parent.inset;
             y: parent.inset;
-            width: 124px;
+            width: 96px;
             height: 46px;
             label: "Back";
             activated => { root.library-back(); }
         }
-        for label[index] in ["Artists", "Albums", "Tracks", "Playlists", "Folders"]: PanelButton {
-            x: parent.inset + index * (parent.category-width + parent.category-gap);
-            y: 70px;
+        for label[index] in ["Albums", "Playlists", "Folders"]: PanelButton {
+            x: parent.category-x + index * (parent.category-width + parent.category-gap);
+            y: parent.inset;
             width: parent.category-width;
             height: 46px;
             label: label;
@@ -720,7 +702,7 @@ export component PlayerScreen inherits Window {
         }
         for entry[index] in root.library-items: LibraryItem {
             x: parent.inset;
-            y: 124px + index * (parent.row-height + parent.row-gap);
+            y: 70px + index * (parent.row-height + parent.row-gap);
             width: parent.width - 2 * parent.inset;
             height: parent.row-height;
             item: entry;
@@ -780,7 +762,7 @@ export component PlayerScreen inherits Window {
         }
     }
 
-    if root.active-tab == 4: ListPanel {
+    if root.active-tab == 3: ListPanel {
         area-width: parent.width - 128px;
         area-height: parent.height;
         private property <length> controls-y: root.intercom-status == "" ? 72px : 104px;
@@ -947,22 +929,11 @@ export component PlayerScreen inherits Window {
         SidebarTab {
             x: 16px;
             y: 376px;
-            icon: @image-url("icons/library.png");
-            label: "Library";
-            selected: root.active-tab == 3;
-            activated => {
-                root.active-tab = 3;
-                root.library-open();
-            }
-        }
-        SidebarTab {
-            x: 16px;
-            y: 488px;
             icon: @image-url("icons/phone.png");
             label: "Phone";
-            selected: root.active-tab == 4;
+            selected: root.active-tab == 3;
             indicator: root.intercom-in-call;
-            activated => { root.active-tab = 4; }
+            activated => { root.active-tab = 3; }
         }
     }
 

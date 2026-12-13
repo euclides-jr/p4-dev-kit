@@ -16,7 +16,7 @@ The touchscreen sends Previous, Play/Pause, and Next to the current Music Assist
 
 ## Music Assistant library
 
-The **Library** tab browses artists, albums, tracks, playlists, and folders over the Music Assistant API on LAN port 8095. Create a long-lived token with `library.read` access in Music Assistant, then set `MUSIC_ASSISTANT_TOKEN` in the build environment before building and flashing. Set `MUSIC_ASSISTANT_IP` if the library is served from a different host than `SENDSPIN_SERVER_IP`.
+The **Music** tab browses albums, playlists, and folders above the player. Browsing uses the Music Assistant API on LAN port 8095. Create a long-lived token with `library.read` access in Music Assistant, then set `MUSIC_ASSISTANT_TOKEN` in the build environment before building and flashing. Set `MUSIC_ASSISTANT_IP` if the library is served from a different host than `SENDSPIN_SERVER_IP`.
 
 Select **Folders** to open a provider and browse its directories. **Back** returns to the previous folder and page.
 

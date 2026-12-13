@@ -37,13 +37,11 @@ impl LibraryUi {
             starting_playback: false,
         }));
 
-        let open = Rc::clone(&browser);
-        screen.on_library_open(move || {
-            let mut browser = open.borrow_mut();
-            if browser.history.is_empty() {
-                browser.select_category(Category::Albums);
-            }
-        });
+        if music_library::configuration_error().is_some() {
+            browser.borrow_mut().select_category(Category::Albums);
+        } else {
+            screen.set_library_status("Waiting for Wi-Fi…".into());
+        }
         let category = Rc::clone(&browser);
         screen.on_library_select_category(move |index| {
             if let Some(category_id) = usize::try_from(index)
@@ -74,6 +72,13 @@ impl LibraryUi {
         let retry = Rc::clone(&browser);
         screen.on_library_retry(move || retry.borrow_mut().load());
         Self(browser)
+    }
+
+    pub(super) fn open(&self) {
+        let mut browser = self.0.borrow_mut();
+        if browser.history.is_empty() {
+            browser.select_category(Category::Albums);
+        }
     }
 
     pub(super) fn update(&self) {

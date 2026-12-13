@@ -1,4 +1,4 @@
-//! Presentation of the player, timer, lights, library, and phone tabs.
+//! Presentation of the music, timer, lights, and phone tabs.
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, fmt::Write};
 use jiff::{Timestamp, tz::TimeZone};
@@ -139,6 +139,9 @@ impl Ui {
         let connected = wifi::is_connected();
         if self.screen.get_wifi_connected() != connected {
             self.screen.set_wifi_connected(connected);
+            if connected {
+                self.library.open();
+            }
         }
         let Some(minute) = wall_clock::unix_minute() else {
             return;

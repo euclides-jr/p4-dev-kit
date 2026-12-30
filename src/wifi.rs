@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use aligned::{A4, Aligned};
 use embassy_futures::join::join;
@@ -7,7 +7,7 @@ use embassy_net_driver_channel::{
     self as channel,
     driver::{HardwareAddress, LinkState},
 };
-use embassy_time::{Delay, Duration, Timer, with_timeout};
+use embassy_time::{Delay, Duration, Instant, Timer, with_timeout};
 use esp_hal::{Async, gpio::Output, rng::Rng, sdmmc::Slot};
 use esp_hosted::{
     RpcIdP as RpcId, RpcP as Rpc, RpcTypeP as RpcType,
@@ -34,8 +34,18 @@ const TX_MASK: u32 = 0x0fff;
 const FIFO_END: u32 = 0x1f800;
 const HEADER: usize = 12;
 const SERIAL_TLV: usize = 12;
+/// With no data frame from the C6 for this long, ARP the gateway to provoke one.
+const RX_PROBE_AFTER: Duration = Duration::from_secs(10);
+const RX_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// The C6 can stay "associated" after losing the AP without sending
+/// EventStaDisconnected. Past this much RX silence the link is declared dead
+/// and the C6 is reset.
+const RX_DEAD_AFTER: Duration = Duration::from_secs(30);
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Current DHCP address and gateway (big-endian octets), or 0 without a lease.
+static LEASE_ADDRESS: AtomicU32 = AtomicU32::new(0);
+static LEASE_GATEWAY: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn is_connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
@@ -59,6 +69,8 @@ enum Error {
     Frame,
     Rpc(RpcId, i32),
     Credentials,
+    /// Associated, but nothing received, even in reply to gateway ARP probes.
+    LinkDead,
 }
 
 impl From<MmcError> for Error {
@@ -363,13 +375,38 @@ impl Hosted {
         }
     }
 
+    /// Wraps an Ethernet frame for the C6's station interface and sends it.
+    async fn send_ethernet(
+        &mut self,
+        tx: &mut Aligned<A4, [u8; FRAME]>,
+        packet: &[u8],
+    ) -> Result<(), Error> {
+        let frame: &mut [u8] = &mut **tx;
+        let len = HEADER + packet.len();
+        frame[..HEADER].fill(0);
+        frame[0] = 1;
+        frame[2..4].copy_from_slice(&(packet.len() as u16).to_le_bytes());
+        frame[4..6].copy_from_slice(&(HEADER as u16).to_le_bytes());
+        frame[HEADER..len].copy_from_slice(packet);
+        frame[len..len.next_multiple_of(4)].fill(0);
+        let checksum = frame[..len]
+            .iter()
+            .fold(0u16, |sum, &byte| sum.wrapping_add(u16::from(byte)));
+        frame[6..8].copy_from_slice(&checksum.to_le_bytes());
+        self.send(tx, len).await
+    }
+
     async fn run_network(
         &mut self,
         rx: &mut Aligned<A4, [u8]>,
         runner: &mut channel::Runner<'_, MTU>,
+        mac: [u8; 6],
     ) -> Result<(), Error> {
         let mut tx = Aligned::<A4, _>([0; FRAME]);
         let mut reconnect = embassy_time::Instant::now();
+        // Data-path liveness: the last station-interface frame from the C6.
+        let mut last_rx = Instant::now();
+        let mut next_probe = Instant::now();
         // Transport health, logged on serial so it survives a dead network.
         let (mut loops, mut rx_frames, mut tx_frames) = (0u32, 0u32, 0u32);
         let mut report_at = embassy_time::Instant::now() + Duration::from_secs(10);
@@ -382,6 +419,28 @@ impl Hosted {
                 );
                 (loops, rx_frames, tx_frames) = (0, 0, 0);
                 report_at += Duration::from_secs(10);
+            }
+            let now = Instant::now();
+            if !self.associated {
+                last_rx = now;
+            } else if now - last_rx >= RX_DEAD_AFTER {
+                log::warn!(
+                    "Wi-Fi link dead: associated but nothing received for {} s; resetting C6",
+                    (now - last_rx).as_secs()
+                );
+                return Err(Error::LinkDead);
+            } else if now - last_rx >= RX_PROBE_AFTER && now >= next_probe {
+                next_probe = now + RX_PROBE_INTERVAL;
+                let gateway = LEASE_GATEWAY.load(Ordering::Relaxed);
+                if gateway != 0 {
+                    log::info!(
+                        "Wi-Fi RX silent for {} s; probing gateway",
+                        (now - last_rx).as_secs()
+                    );
+                    let request =
+                        arp_request(mac, LEASE_ADDRESS.load(Ordering::Relaxed), gateway);
+                    self.send_ethernet(&mut tx, &request).await?;
+                }
             }
             if !self.associated && embassy_time::Instant::now() >= reconnect {
                 log::info!("Wi-Fi reconnecting");
@@ -427,6 +486,9 @@ impl Hosted {
             for (interface, payload) in frames {
                 active = true;
                 rx_frames = rx_frames.wrapping_add(1);
+                if interface == 1 {
+                    last_rx = Instant::now();
+                }
                 if decode_rpc(interface, payload, &mut self.message) {
                     self.handle_event();
                 } else if interface == 1 && self.associated && payload.len() <= MTU {
@@ -444,19 +506,7 @@ impl Hosted {
                 active = true;
                 tx_frames = tx_frames.wrapping_add(1);
                 let result = if self.associated {
-                    let frame: &mut [u8] = &mut *tx;
-                    let len = HEADER + packet.len();
-                    frame[..HEADER].fill(0);
-                    frame[0] = 1;
-                    frame[2..4].copy_from_slice(&(packet.len() as u16).to_le_bytes());
-                    frame[4..6].copy_from_slice(&(HEADER as u16).to_le_bytes());
-                    frame[HEADER..len].copy_from_slice(packet);
-                    frame[len..len.next_multiple_of(4)].fill(0);
-                    let checksum = frame[..len]
-                        .iter()
-                        .fold(0u16, |sum, &byte| sum.wrapping_add(u16::from(byte)));
-                    frame[6..8].copy_from_slice(&checksum.to_le_bytes());
-                    self.send(&tx, len).await
+                    self.send_ethernet(&mut tx, packet).await
                 } else {
                     Ok(())
                 };
@@ -529,6 +579,20 @@ fn decode_rpc(interface: u8, payload: &[u8], rpc: &mut Rpc) -> bool {
     rpc.decode(&mut PbDecoder::new(data), data.len()).is_ok()
 }
 
+/// A broadcast ARP request for `target` (IPv4 octets as a big-endian u32).
+fn arp_request(mac: [u8; 6], sender: u32, target: u32) -> [u8; 42] {
+    let mut frame = [0u8; 42];
+    frame[0..6].fill(0xff);
+    frame[6..12].copy_from_slice(&mac);
+    frame[12..14].copy_from_slice(&[0x08, 0x06]);
+    // Ethernet, IPv4, 6-byte MAC, 4-byte address, request.
+    frame[14..22].copy_from_slice(&[0, 1, 0x08, 0x00, 6, 4, 0, 1]);
+    frame[22..28].copy_from_slice(&mac);
+    frame[28..32].copy_from_slice(&sender.to_be_bytes());
+    frame[38..42].copy_from_slice(&target.to_be_bytes());
+    frame
+}
+
 fn report(error: Error) {
     match error {
         Error::Bus(error) => log::info!("ESP-Hosted SDIO error: {error:?}"),
@@ -544,8 +608,13 @@ async fn print_lease(stack: Stack<'_>) {
         stack.wait_config_up().await;
         if let Some(config) = stack.config_v4() {
             log::info!("Wi-Fi joined {SSID}, IPv4 {}", config.address);
+            let gateway = config.gateway.map_or(0, |gateway| gateway.to_bits());
+            LEASE_ADDRESS.store(config.address.address().to_bits(), Ordering::Relaxed);
+            LEASE_GATEWAY.store(gateway, Ordering::Relaxed);
         }
         stack.wait_config_down().await;
+        LEASE_ADDRESS.store(0, Ordering::Relaxed);
+        LEASE_GATEWAY.store(0, Ordering::Relaxed);
     }
 }
 
@@ -581,7 +650,7 @@ pub async fn run(
         message: alloc::boxed::Box::new(Rpc::default()),
         response: alloc::boxed::Box::new(Rpc::default()),
     };
-    let mac = hosted.restart(rx, &mut reset, password).await;
+    let mut mac = hosted.restart(rx, &mut reset, password).await;
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
     // DHCP, DNS, NTP, remote log, Sendspin, Music Assistant, Home Assistant, and intercom signaling and audio.
@@ -610,11 +679,11 @@ pub async fn run(
     crate::speaker::start(spawner, stack);
     join(join(network.run(), print_lease(stack)), async {
         loop {
-            if let Err(error) = hosted.run_network(rx, &mut transport).await {
+            if let Err(error) = hosted.run_network(rx, &mut transport, mac).await {
                 report(error);
             }
             publish_link(&mut transport, false);
-            let mac = hosted.restart(rx, &mut reset, password).await;
+            mac = hosted.restart(rx, &mut reset, password).await;
             transport.set_hardware_address(HardwareAddress::Ethernet(mac));
         }
     })

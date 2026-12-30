@@ -74,6 +74,8 @@ opt-level     = 3
 
 [patch.crates-io]
 esp-hal = { path = "vendor/esp-hal" }
+# Lets several tasks wait for the network; see `state_waker` there.
+embassy-net = { path = "vendor/embassy-net" }
 
 es8311 = { path = "vendor/es8311" }
 

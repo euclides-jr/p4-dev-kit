@@ -183,7 +183,7 @@ pub async fn run(spawner: Spawner) -> ! {
 
     // USB host stays off the display executor so rendering cannot delay its polling.
     spawner.spawn(usb_host::run(Usb::new_hs(peripherals.USB_HS)).expect("spawn USB host once"));
-    spawner.spawn(crate::wifi::run(slot, reset, spawner).expect("spawn Wi-Fi task once"));
+    spawner.spawn(crate::wifi::run(slot, reset, flash, spawner).expect("spawn Wi-Fi task once"));
     log::info!(
         "Main stack: {} bytes usable, {} never used so far",
         crate::stack::usable_bytes(),

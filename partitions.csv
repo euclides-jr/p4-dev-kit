@@ -1,5 +1,11 @@
-# Existing factory layout with a dedicated crash record sector.
-nvs, data, nvs, 0x9000, 0x6000,
+# Name, Type, SubType, Offset, Size, Flags
+# 16 MiB flash: a USB-flashed factory app and two OTA slots of equal size.
+# Keep the slot size in sync with TARGET in src/ota.rs and tools/ota_update.py.
+nvs, data, nvs, 0x9000, 0x4000,
+otadata, data, ota, 0xd000, 0x2000,
 phy_init, data, phy, 0xf000, 0x1000,
-factory, app, factory, 0x10000, 0xfa0000,
+factory, app, factory, 0x10000, 0x540000,
+ota_0, app, ota_0, 0x550000, 0x540000,
+ota_1, app, ota_1, 0xa90000, 0x540000,
+# Latest panic record (src/crash.rs); 0x06 is an unused data subtype.
 crashlog, data, 0x06, 0xfff000, 0x1000,

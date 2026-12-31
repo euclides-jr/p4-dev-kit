@@ -3,6 +3,7 @@ debug/
 target/
 .cargo/wifi-password
 .cargo/camera-relay-token
+.cargo/esp-config.local.toml
 
 # Editor configuration
 .vscode/

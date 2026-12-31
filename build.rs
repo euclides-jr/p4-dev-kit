@@ -26,6 +26,7 @@ fn main() {
         "CAMERA_MJPEG_AUTOSTART",
         "REMOTE_LOG_IP",
         "REMOTE_LOG_PORT",
+        "OTA_TOKEN",
         "ESP_LOG",
         "INTERCOM_DEVICE_ID",
         "INTERCOM_AUDIO_CONTROL_PORT",

@@ -1,8 +1,12 @@
 # Keep compilation settings in this file and user/runtime settings in `esp-config.toml`.
-include = ["esp-config.toml"]
+# `esp-config.local.toml` is not in git and holds OTA_TOKEN.
+include = [
+  "esp-config.toml",
+  { path = "esp-config.local.toml", optional = true },
+]
 
 [target.riscv32imafc-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32p4 --partition-table partitions.csv"
+runner = "espflash flash --monitor --chip esp32p4 --partition-table partitions.csv --target-app-partition factory --erase-parts otadata"
 
 [build]
 rustflags = [

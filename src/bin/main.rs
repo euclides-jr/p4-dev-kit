@@ -98,6 +98,8 @@ mod wifi;
 mod crash;
 #[path = "../mic.rs"]
 mod mic;
+#[path = "../ota.rs"]
+mod ota;
 #[path = "../remote_log.rs"]
 mod remote_log;
 #[path = "../speaker.rs"]

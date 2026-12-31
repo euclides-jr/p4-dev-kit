@@ -632,6 +632,7 @@ async fn print_lease(stack: Stack<'_>) {
 pub async fn run(
     slot: Slot<'static, 1, Async>,
     mut reset: Output<'static>,
+    flash: esp_storage::FlashStorage<'static>,
     spawner: embassy_executor::Spawner,
 ) {
     let password = PASSWORD.strip_suffix(b"\n").unwrap_or(PASSWORD);
@@ -664,8 +665,8 @@ pub async fn run(
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
     // DHCP, DNS, NTP, remote log, Sendspin, Music Assistant, Home Assistant,
-    // camera, and intercom signaling and audio.
-    static RESOURCES: StaticCell<StackResources<15>> = StaticCell::new();
+    // camera, intercom signaling and audio, and OTA.
+    static RESOURCES: StaticCell<StackResources<16>> = StaticCell::new();
     let (mut transport, device) = channel::new(
         CHANNEL.init_with(channel::State::new),
         HardwareAddress::Ethernet(mac),
@@ -689,6 +690,7 @@ pub async fn run(
     crate::intercom_audio::start(spawner, stack);
     crate::mic::start(spawner, stack);
     crate::speaker::start(spawner, stack);
+    crate::ota::start(spawner, stack, flash);
     join(join(network.run(), print_lease(stack)), async {
         loop {
             if let Err(error) = hosted.run_network(rx, &mut transport, mac).await {

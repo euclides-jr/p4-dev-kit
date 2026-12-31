@@ -8,7 +8,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 # These win over [env] in .cargo. An empty address turns a service off.
-export P4_WIFI_SSID=ESP-Studio
+export P4_WIFI_SSID=ESP-Studio OTA_TOKEN=
 case "${1-}" in
   --as-panel) ;;
   "")

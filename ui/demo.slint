@@ -1,4 +1,5 @@
 import { PanelButton } from "buttons.slint";
+import { PullDownEdge, PullDownOverlay } from "overlay.slint";
 import { TimerPanel, TimerRow } from "timer.slint";
 import { CurrentWeather, ForecastDay, WeatherPanel } from "weather.slint";
 
@@ -360,6 +361,8 @@ export component PlayerScreen inherits Window {
     callback next-track();
     callback volume-changed(int);
     in-out property <int> active-tab: 0;
+    in-out property <bool> overlay-open <=> overlay.open;
+    out property <bool> overlay-showing: overlay.showing;
     in property <string> timer-time: "05:00";
     in property <bool> timer-online: false;
     in property <[TimerRow]> timers;
@@ -1025,6 +1028,30 @@ export component PlayerScreen inherits Window {
             fullscreen: true;
             activated => { root.camera-fullscreen = false; }
         }
+    }
+
+    // Above the panels, and over the sidebar only as far down as its first tab.
+    // Full-screen video has its button in the sidebar's place.
+    PullDownEdge {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 128px;
+        height: 72px;
+        pulled => { root.overlay-open = true; }
+    }
+    if !root.camera-fullscreen: PullDownEdge {
+        x: parent.width - self.width;
+        y: 0px;
+        width: 128px;
+        height: 40px;
+        pulled => { root.overlay-open = true; }
+    }
+
+    overlay := PullDownOverlay {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
     }
 
     function set-volume-at(offset: length) {

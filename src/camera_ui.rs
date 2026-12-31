@@ -39,10 +39,18 @@ pub(super) struct CameraUi {
     fullscreen: bool,
     has_frame: bool,
     dirty: bool,
+    /// The pull-down overlay is on top, so the video must not be drawn.
+    covered: bool,
 }
 
 impl CameraUi {
     pub(super) fn update(&mut self, screen: &PlayerScreen) {
+        let covered = screen.get_overlay_showing();
+        if self.covered && !covered {
+            // Put the picture back without waiting for the next frame.
+            self.dirty = self.has_frame;
+        }
+        self.covered = covered;
         let active = screen.get_camera_active();
         if !active && screen.get_camera_fullscreen() {
             screen.set_camera_fullscreen(false);
@@ -189,11 +197,11 @@ impl CameraUi {
     }
 
     pub(super) fn take_redraw(&mut self) -> bool {
-        mem::take(&mut self.dirty)
+        !self.covered && mem::take(&mut self.dirty)
     }
 
     pub(super) fn draw(&mut self, framebuffer: &mut [Rgb565Pixel]) {
-        if !self.has_frame {
+        if !self.has_frame || self.covered {
             return;
         }
         #[cfg(feature = "camera-h264")]

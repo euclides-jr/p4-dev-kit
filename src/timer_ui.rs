@@ -94,6 +94,7 @@ impl TimerUi {
         if let Some(seconds) = finished {
             if !self.alarm {
                 screen.set_active_tab(1);
+                screen.set_overlay_open(false);
                 log::info!("Timer alarm shown");
             }
             set_text(

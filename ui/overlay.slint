@@ -1,0 +1,63 @@
+// How far a finger must travel for a swipe to count.
+global Swipe {
+    out property <length> distance: 60px;
+}
+
+// A strip along the top edge; swiping down from it opens the overlay.
+// It takes every touch that starts on it, so keep it clear of controls.
+export component PullDownEdge inherits SwipeGestureHandler {
+    callback pulled();
+
+    handle-swipe-down: true;
+    moved => {
+        if self.current-position.y - self.pressed-position.y >= Swipe.distance {
+            root.pulled();
+        }
+    }
+}
+
+// Full-screen sheet that slides in from the top. A swipe up from anywhere closes it.
+// The gesture area stays still while the sheet moves, so that the slide itself
+// is not mistaken for finger movement.
+export component PullDownOverlay inherits SwipeGestureHandler {
+    in-out property <bool> open: false;
+    // True until the sheet has slid out completely.
+    out property <bool> showing: root.open || sheet.y > -sheet.height;
+
+    enabled: root.open;
+    handle-swipe-up: true;
+    moved => {
+        if self.pressed-position.y - self.current-position.y >= Swipe.distance {
+            root.open = false;
+        }
+    }
+
+    sheet := Rectangle {
+        y: root.open ? 0px : -self.height;
+        width: parent.width;
+        height: parent.height;
+        // Opaque: the video is not drawn while the sheet shows (src/camera_ui.rs).
+        background: #172231;
+        animate y { duration: 200ms; easing: ease-out; }
+
+        Text {
+            x: 32px;
+            y: 24px;
+            text: "Quick actions";
+            font-size: 36px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+
+        // Actions go here, between the title and the handle.
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 24px;
+            width: 120px;
+            height: 8px;
+            border-radius: 4px;
+            background: #384759;
+        }
+    }
+}

@@ -35,6 +35,8 @@ MUSIC_ASSISTANT_PLAYER_ID = "up63403e3d"
 # Home Assistant LAN endpoint. Supply HOME_ASSISTANT_TOKEN in the build environment.
 HOME_ASSISTANT_IP = "192.168.178.25"
 # Set HOME_ASSISTANT_WEATHER to override weather.forecast_home, or to "none" to disable it.
+# Timers: the satellite-agent on the NanoPi (port 8099), as satellite INTERCOM_DEVICE_ID.
+TIMER_AGENT_IP = "192.168.178.25"
 # Camera relay on the NanoPi. Store the token in .cargo/camera-relay-token.
 CAMERA_RELAY_IP = "192.168.178.25"
 # Wall clock source and Europe/Berlin daylight-saving rules (POSIX TZ format).

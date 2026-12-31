@@ -1,12 +1,11 @@
 //! Presentation of the music, timer, lights, phone, and weather tabs.
-use alloc::{rc::Rc, vec::Vec};
-use core::{cell::RefCell, fmt::Write};
+use alloc::vec::Vec;
+use core::fmt::Write;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 use crate::{
     home_assistant::{self, Connection, LightState, Snapshot},
     sendspin::controller::{self, Command, Track},
-    timer::Countdown,
     wall_clock, wifi,
 };
 
@@ -18,12 +17,15 @@ mod camera_ui;
 mod library_ui;
 #[path = "phone_ui.rs"]
 mod phone_ui;
+#[path = "timer_ui.rs"]
+mod timer_ui;
 #[path = "weather_ui.rs"]
 mod weather_ui;
 
 use camera_ui::CameraUi;
 use library_ui::LibraryUi;
 use phone_ui::PhoneUi;
+use timer_ui::TimerUi;
 use weather_ui::WeatherUi;
 
 pub struct Ui {
@@ -32,8 +34,7 @@ pub struct Ui {
     track_generation: u32,
     /// Second of playback last shown, so text redraws once a second.
     shown_second: Option<i64>,
-    timer: Rc<RefCell<Countdown>>,
-    shown_timer_second: Option<u64>,
+    timer: TimerUi,
     shown_lights: Option<Snapshot>,
     library: LibraryUi,
     phone: PhoneUi,
@@ -62,32 +63,6 @@ impl Ui {
         screen.on_previous_track(|| controller::request(Command::Previous));
         screen.on_next_track(|| controller::request(Command::Next));
         screen.on_volume_changed(|volume| controller::request_volume(volume.clamp(0, 100) as u8));
-        let timer = Rc::new(RefCell::new(Countdown::new()));
-        let adjust_timer = timer.clone();
-        screen.on_timer_adjust(move |seconds| {
-            crate::alarm::stop();
-            adjust_timer.borrow_mut().adjust(seconds);
-        });
-        let toggle_timer = timer.clone();
-        screen.on_timer_toggle(move || {
-            let mut timer = toggle_timer.borrow_mut();
-            let was_complete = timer.complete;
-            timer.toggle(now_ms());
-            if timer.complete && !was_complete {
-                crate::alarm::start();
-                log::info!("Timer alarm started");
-                crate::gt911::wake();
-            }
-        });
-        let reset_timer = timer.clone();
-        screen.on_timer_reset(move || {
-            crate::alarm::stop();
-            reset_timer.borrow_mut().reset();
-        });
-        screen.on_timer_stop_alarm(|| {
-            crate::alarm::stop();
-            log::info!("Timer alarm stopped");
-        });
         screen.on_light_toggle(|index| {
             if let Ok(index) = usize::try_from(index) {
                 home_assistant::request_toggle(index);
@@ -98,12 +73,11 @@ impl Ui {
             phone: PhoneUi::new(&screen),
             camera: CameraUi::default(),
             weather: WeatherUi::default(),
+            timer: TimerUi::new(&screen),
             screen,
             track: Track::EMPTY,
             track_generation: u32::MAX,
             shown_second: None,
-            timer,
-            shown_timer_second: None,
             shown_lights: None,
             timezone: TimeZone::posix(env!("CLOCK_TZ")).unwrap_or_else(|error| {
                 log::warn!("Invalid CLOCK_TZ, using UTC: {error}");
@@ -152,7 +126,7 @@ impl Ui {
             screen.set_subtitle(text)
         });
         self.update_progress(state.connected);
-        self.update_timer();
+        self.timer.update(&self.screen);
         let home = home_assistant::snapshot();
         self.update_lights(home);
         self.update_status();
@@ -244,31 +218,6 @@ impl Ui {
             screen.set_lights(tiles.as_slice().into());
         }
         self.shown_lights = Some(snapshot);
-    }
-
-    fn update_timer(&mut self) {
-        let mut timer = self.timer.borrow_mut();
-        let was_complete = timer.complete;
-        let remaining = timer.remaining(now_ms());
-        if timer.complete && !was_complete {
-            self.screen.set_active_tab(1);
-            crate::alarm::start();
-            log::info!("Timer alarm started");
-        }
-        if crate::alarm::active() {
-            crate::gt911::wake();
-        }
-        let seconds = remaining.div_ceil(1000);
-        self.screen.set_timer_alarm(crate::alarm::active());
-        self.screen.set_timer_running(timer.deadline.is_some());
-        self.screen.set_timer_complete(timer.complete);
-        self.screen.set_timer_can_start(remaining != 0);
-        if self.shown_timer_second != Some(seconds) {
-            self.shown_timer_second = Some(seconds);
-            let mut text = ClockText::default();
-            let _ = write!(text, "{:02}:{:02}", seconds / 60, seconds % 60);
-            self.screen.set_timer_time(text.as_str().into());
-        }
     }
 
     fn update_progress(&mut self, connected: bool) {

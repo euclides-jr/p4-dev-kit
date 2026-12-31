@@ -1,10 +1,11 @@
 //! WebSocket upgrade and masked client frames shared by the LAN clients.
 
+use alloc::vec::Vec;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core::{fmt::Write as _, net::Ipv4Addr};
 use embassy_net::tcp::TcpSocket;
-use embassy_time::Instant;
-use embedded_io_async::Write as _;
+use embassy_time::{Duration, Instant, with_timeout};
+use embedded_io_async::{Read as _, Write as _};
 use esp_hal::rng::Rng;
 use sha1::{Digest, Sha1};
 
@@ -163,4 +164,87 @@ pub(crate) async fn send_frame_timed(
         .await
         .map_err(|_| "WebSocket payload write")?;
     Ok(written_at)
+}
+
+/// Read the rest of a frame, and of a fragmented message, after its first byte. False if it
+/// was a ping or pong, which are answered here.
+pub(crate) async fn receive_text(
+    socket: &mut TcpSocket<'_>,
+    first: u8,
+    message: &mut Vec<u8>,
+) -> Result<bool, &'static str> {
+    const MAX_TEXT_BYTES: usize = 16 * 1024;
+    message.clear();
+    let mut fragmented = false;
+    let mut header = [first, 0];
+    loop {
+        socket
+            .read_exact(&mut header[1..])
+            .await
+            .map_err(|_| "read frame")?;
+        if header[0] & 0x70 != 0 || header[1] & 0x80 != 0 {
+            return Err("invalid server frame");
+        }
+        let final_frame = header[0] & 0x80 != 0;
+        let opcode = header[0] & 0x0f;
+        let len = match header[1] {
+            126 => {
+                let mut length = [0; 2];
+                socket
+                    .read_exact(&mut length)
+                    .await
+                    .map_err(|_| "read frame length")?;
+                usize::from(u16::from_be_bytes(length))
+            }
+            127 => return Err("server frame too large"),
+            length => usize::from(length),
+        };
+        match opcode {
+            1 if !fragmented => fragmented = !final_frame,
+            0 if fragmented => {}
+            8 => return Err("server closed WebSocket"),
+            9 | 10 if final_frame && len <= 125 => {
+                let mut control = [0; 125];
+                socket
+                    .read_exact(&mut control[..len])
+                    .await
+                    .map_err(|_| "read control frame")?;
+                if opcode == 9 {
+                    with_timeout(
+                        Duration::from_secs(5),
+                        send_frame_timed(socket, 10, &mut control[..len]),
+                    )
+                    .await
+                    .map_err(|_| "send timed out")??;
+                }
+                // Yield between standalone controls so idle ping/pong frames can't
+                // keep a text read pending until its deadline.
+                if !fragmented {
+                    return Ok(false);
+                }
+                socket
+                    .read_exact(&mut header[..1])
+                    .await
+                    .map_err(|_| "read frame")?;
+                continue;
+            }
+            _ => return Err("unexpected WebSocket opcode"),
+        }
+        let offset = message.len();
+        if offset + len > MAX_TEXT_BYTES {
+            return Err("server message too large");
+        }
+        message.resize(offset + len, 0);
+        socket
+            .read_exact(&mut message[offset..])
+            .await
+            .map_err(|_| "read text payload")?;
+        if final_frame {
+            return Ok(true);
+        }
+        socket
+            .read_exact(&mut header[..1])
+            .await
+            .map_err(|_| "read frame")?;
+    }
 }

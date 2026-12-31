@@ -13,7 +13,7 @@ case "${1-}" in
   --as-panel) ;;
   "")
     export SENDSPIN_SERVER_IP= MUSIC_ASSISTANT_PLAYER_ID= MIC_STREAM_IP= SPEAKER_STREAM_SOURCE= \
-      INTERCOM_IP= CAMERA_RELAY_IP= REMOTE_LOG_IP=
+      INTERCOM_IP= CAMERA_RELAY_IP= REMOTE_LOG_IP= TIMER_AGENT_IP="${SIM_TIMER_AGENT_IP-}"
     ;;
   *)
     echo "usage: simulator/build.sh [--as-panel]" >&2

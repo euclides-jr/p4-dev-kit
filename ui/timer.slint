@@ -1,0 +1,196 @@
+import { PanelButton } from "buttons.slint";
+
+export struct TimerRow {
+    id: int,
+    name: string,
+    left: string,
+    paused: bool,
+}
+
+// Timers live in the satellite-agent: these were set here or by voice.
+export component TimerPanel inherits Rectangle {
+    in property <string> time;
+    in property <bool> can-start;
+    in property <bool> online;
+    in property <[TimerRow]> timers;
+    in property <string> more;
+    in property <bool> alarm;
+    in property <string> finished;
+    callback adjust(int);
+    callback reset();
+    callback start();
+    callback cancel(int);
+    callback pause(int);
+    callback resume(int);
+    callback stop-alarm();
+
+    width: 1060px;
+    height: 576px;
+    border-radius: 44px;
+    background: #172231;
+    border-width: 2px;
+    border-color: #27364a;
+
+    if !root.alarm: Rectangle {
+        Text {
+            x: 36px;
+            y: 32px;
+            text: "New timer";
+            font-size: 32px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        Text {
+            x: 36px;
+            y: 84px;
+            width: 430px;
+            height: 132px;
+            text: root.time;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 112px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        for step[index] in [
+            { label: "−1 min", by: -60 }, { label: "+1 min", by: 60 }, { label: "+10 min", by: 600 },
+            { label: "−10 sec", by: -10 }, { label: "+10 sec", by: 10 }, { label: "Reset", by: 0 },
+        ]: PanelButton {
+            x: 36px + Math.mod(index, 3) * 146px;
+            y: 236px + Math.floor(index / 3) * 88px;
+            width: 138px;
+            label: step.label;
+            activated => {
+                if step.by == 0 { root.reset(); }
+                else { root.adjust(step.by); }
+            }
+        }
+        PanelButton {
+            x: 36px;
+            y: 436px;
+            width: 430px;
+            height: 96px;
+            label: root.online ? "Start" : "Not connected";
+            primary: true;
+            enabled: root.online && root.can-start;
+            activated => { root.start(); }
+        }
+
+        Rectangle {
+            x: 502px;
+            y: 36px;
+            width: 2px;
+            height: parent.height - 72px;
+            background: #27364a;
+        }
+
+        Text {
+            x: 540px;
+            y: 32px;
+            text: "Running";
+            font-size: 32px;
+            font-weight: 700;
+            color: #edf5ff;
+        }
+        Text {
+            x: 540px;
+            y: 38px;
+            width: 484px;
+            text: root.online ? root.more : "Timer service not reachable";
+            horizontal-alignment: right;
+            font-size: 22px;
+            color: #9eb0c6;
+        }
+        if root.timers.length == 0: Text {
+            x: 540px;
+            y: 220px;
+            width: 484px;
+            text: "No timers";
+            horizontal-alignment: center;
+            font-size: 25px;
+            color: #9eb0c6;
+        }
+        if root.timers.length == 0: Text {
+            x: 540px;
+            y: 266px;
+            width: 484px;
+            text: "“Hey Jarvis, set a timer for ten minutes”";
+            horizontal-alignment: center;
+            font-size: 22px;
+            color: #758197;
+        }
+        for timer[index] in root.timers: Rectangle {
+            x: 540px;
+            y: 92px + index * 112px;
+            width: 484px;
+            height: 100px;
+            border-radius: 24px;
+            background: #202c3c;
+            Text {
+                x: 22px;
+                y: 12px;
+                text: timer.left;
+                font-size: 36px;
+                font-weight: 700;
+                color: timer.paused ? #9eb0c6 : #68cdbd;
+            }
+            Text {
+                x: 22px;
+                y: 64px;
+                text: timer.paused ? timer.name + ", paused" : timer.name;
+                font-size: 22px;
+                color: #9eb0c6;
+            }
+            PanelButton {
+                x: 224px;
+                y: 14px;
+                width: 122px;
+                label: timer.paused ? "Resume" : "Pause";
+                enabled: root.online;
+                activated => {
+                    if timer.paused { root.resume(timer.id); }
+                    else { root.pause(timer.id); }
+                }
+            }
+            PanelButton {
+                x: 354px;
+                y: 14px;
+                width: 116px;
+                label: "Cancel";
+                enabled: root.online;
+                activated => { root.cancel(timer.id); }
+            }
+        }
+    }
+
+    if root.alarm: Rectangle {
+        Text {
+            y: 80px;
+            width: parent.width;
+            height: 120px;
+            text: root.finished;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 112px;
+            font-weight: 700;
+            color: #68cdbd;
+        }
+        Text {
+            y: 210px;
+            width: parent.width;
+            text: "Time is up";
+            horizontal-alignment: center;
+            font-size: 36px;
+            color: #edf5ff;
+        }
+        PanelButton {
+            x: (parent.width - self.width) / 2;
+            y: 330px;
+            width: 460px;
+            height: 150px;
+            label: "Stop";
+            primary: true;
+            activated => { root.stop-alarm(); }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+export component PanelButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback activated();
+    width: 176px;
+    height: 72px;
+    border-radius: 24px;
+    background: !root.enabled ? #202a39 : root.primary ? (touch.pressed ? #8fddd0 : #68cdbd) : (touch.pressed ? #384759 : #273344);
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: !root.enabled ? #758197 : root.primary ? #101e27 : #ecf4ff;
+        font-size: 25px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.activated(); }
+    }
+}

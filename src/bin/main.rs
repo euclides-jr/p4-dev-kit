@@ -19,6 +19,9 @@ mod slint_ui;
 #[path = "../timer.rs"]
 mod timer;
 
+#[path = "../timer_agent.rs"]
+mod timer_agent;
+
 #[path = "../usb_host.rs"]
 mod usb_host;
 

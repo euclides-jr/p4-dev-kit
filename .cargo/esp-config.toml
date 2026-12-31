@@ -1,3 +1,6 @@
 # Keep user/runtime configuration values in this file.
 [env]
 P4_WIFI_SSID = "Vodafone-206C"
+SENDSPIN_SERVER_IP = "192.168.178.25"
+MUSIC_ASSISTANT_IP  = "192.168.178.25"
+HOME_ASSISTANT_IP = "192.168.178.25"

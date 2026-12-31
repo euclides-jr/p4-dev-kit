@@ -150,6 +150,12 @@ impl VdmaChannel {
     ///
     /// The caller must hold the `Vdma` peripheral guard before calling this.
     pub(super) fn new(channel_id: u8) -> Self {
+        // On by default in hardware, but esp-emu waits for it, as ESP-IDF sets it.
+        #[cfg(feature = "esp-emu")]
+        crate::peripherals::HP_SYS_CLKRST::regs()
+            .soc_clk_ctrl0()
+            .modify(|_, w| w.gdma_cpu_clk_en().set_bit());
+
         VDMA::regs().reset0().write(|w| w.dmac_rst().set_bit());
         while VDMA::regs().reset0().read().dmac_rst().bit_is_set() {}
         VDMA::regs().cfg0().modify(|_, w| {

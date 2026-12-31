@@ -11,6 +11,8 @@ camera-h264 = []
 # Camera tab: hardware-decoded MJPEG from the relay's /stream.mjpeg. The camera-h264
 # experiment needs `--no-default-features --features ppa-preview-sleep,camera-h264`.
 camera-mjpeg = []
+# For ESP Studio (../esp-sim), not for the board. Build it with simulator/build.sh.
+simulator = ["esp-hal/esp-emu"]
 
 [[bin]]
 name = "p4-dev-kit"

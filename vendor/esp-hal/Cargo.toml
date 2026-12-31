@@ -173,6 +173,8 @@ rustdoc-args = [
 
 [features]
 __bluetooth = []
+# Local addition, ESP32-P4 only: works around gaps in esp-emu 1.7.0. Not for hardware.
+esp-emu = []
 __sdmmc = ["dep:sdio"]
 __usb_otg = [
     "dep:embassy-usb-driver",

@@ -205,6 +205,36 @@ impl InterruptStatus {
         (status_word & (1 << bit)) != 0
     }
 
+    /// esp-emu 1.7.0 delivers the ESP32-P4's interrupts, but its status registers
+    /// always read zero. A software interrupt shows in its request register. Any
+    /// other source that is mapped to this core may be pending, so its handler has
+    /// to look for itself, as handlers of a shared interrupt do.
+    #[cfg(feature = "esp-emu")]
+    fn interrupt_status_word(cpu: Cpu, word: usize) -> u32 {
+        const FIRST_SOFTWARE: usize = Interrupt::FROM_CPU_INTR0 as usize;
+        const LAST_SOFTWARE: usize = Interrupt::FROM_CPU_INTR3 as usize;
+        const SOURCES: usize = 128;
+
+        let first = word * 32;
+        (first..(first + 32).min(SOURCES)).fold(0, |status, source| {
+            let map = match cpu {
+                Cpu::ProCpu => INTERRUPT_CORE0::regs().core_0_intr_map(source).read().bits(),
+                Cpu::AppCpu => INTERRUPT_CORE1::regs().core_1_intr_map(source).read().bits(),
+            };
+            let pending = match source {
+                FIRST_SOFTWARE..=LAST_SOFTWARE => crate::peripherals::SYSTEM::regs()
+                    .cpu_intr_from_cpu(source - FIRST_SOFTWARE)
+                    .read()
+                    .cpu_intr()
+                    .bit_is_set(),
+                // The first 16 are the core's own, which nothing is mapped to.
+                _ => map >= 16,
+            };
+            status | u32::from(pending) << (source % 32)
+        })
+    }
+
+    #[cfg(not(feature = "esp-emu"))]
     #[inline]
     fn interrupt_status_word(cpu: Cpu, word: usize) -> u32 {
         match cpu {

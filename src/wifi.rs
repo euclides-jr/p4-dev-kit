@@ -18,12 +18,22 @@ use sdio::{MmcError, sdio::SdioCard};
 use static_cell::{ConstStaticCell, StaticCell};
 
 const SSID: &str = env!("P4_WIFI_SSID");
-#[cfg(has_wifi_password)]
+/// ESP Studio's own access point, so that the image does not hold the real passphrase.
+#[cfg(feature = "simulator")]
+const PASSWORD: &[u8] = b"esp-studio";
+#[cfg(all(has_wifi_password, not(feature = "simulator")))]
 const PASSWORD: &[u8] = include_bytes!("../.cargo/wifi-password");
-#[cfg(not(has_wifi_password))]
+#[cfg(not(any(has_wifi_password, feature = "simulator")))]
 const PASSWORD: &[u8] = b"";
 const FUNCTION: u8 = 1;
 const BLOCK: usize = 512;
+/// What frames to the C6 are padded to. Longer ones take a transfer of whole blocks and one of
+/// the rest, which esp-emu 1.7.0 takes for two packets, so there it is whole blocks only.
+const TX_UNIT: usize = if cfg!(feature = "simulator") {
+    BLOCK
+} else {
+    4
+};
 const FRAME: usize = 1536;
 const MTU: usize = 1514;
 const TOKEN_REGISTER: u32 = 0x044;
@@ -156,7 +166,7 @@ impl Hosted {
             self.card.cmd53_write::<BLOCK>(
                 FUNCTION,
                 FIFO_END - len as u32,
-                &frame[..len.next_multiple_of(4)],
+                &frame[..len.next_multiple_of(TX_UNIT)],
             ),
         )
         .await
@@ -388,7 +398,7 @@ impl Hosted {
         frame[2..4].copy_from_slice(&(packet.len() as u16).to_le_bytes());
         frame[4..6].copy_from_slice(&(HEADER as u16).to_le_bytes());
         frame[HEADER..len].copy_from_slice(packet);
-        frame[len..len.next_multiple_of(4)].fill(0);
+        frame[len..len.next_multiple_of(TX_UNIT)].fill(0);
         let checksum = frame[..len]
             .iter()
             .fold(0u16, |sum, &byte| sum.wrapping_add(u16::from(byte)));

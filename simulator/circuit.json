@@ -1,0 +1,183 @@
+{
+  "version": 2,
+  "firmware": "../target/simulator/p4-dev-kit.bin",
+  "components": [
+    {
+      "id": "board",
+      "kind": "waveshare-esp32-p4-wifi6-dev-kit",
+      "position": [
+        60,
+        40
+      ]
+    },
+    {
+      "id": "panel",
+      "kind": "waveshare-5-dsi-touch-a",
+      "position": [
+        440,
+        40
+      ],
+      "rotation": 270
+    },
+    {
+      "id": "codec",
+      "kind": "es8311",
+      "position": [
+        560,
+        580
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": {
+        "component": "panel",
+        "pin": "VCC"
+      },
+      "to": {
+        "component": "board",
+        "pin": "3V3"
+      }
+    },
+    {
+      "from": {
+        "component": "panel",
+        "pin": "GND"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GND"
+      }
+    },
+    {
+      "from": {
+        "component": "panel",
+        "pin": "SDA"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO7"
+      }
+    },
+    {
+      "from": {
+        "component": "panel",
+        "pin": "SCL"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO8"
+      }
+    },
+    {
+      "from": {
+        "component": "panel",
+        "pin": "DSI"
+      },
+      "to": {
+        "component": "board",
+        "pin": "DSI"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "VCC"
+      },
+      "to": {
+        "component": "board",
+        "pin": "3V3"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "GND"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GND"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "SDA"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO7"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "SCL"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO8"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "MCLK"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO13"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "SCLK"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO12"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "LRCK"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO10"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "DSDIN"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO9"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "ASDOUT"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO11"
+      }
+    },
+    {
+      "from": {
+        "component": "codec",
+        "pin": "PA"
+      },
+      "to": {
+        "component": "board",
+        "pin": "GPIO53"
+      }
+    }
+  ]
+}

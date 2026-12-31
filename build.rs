@@ -1,8 +1,5 @@
 fn main() {
-    // Stamps crash records so they can be matched to the ELF that produced
-    // them. Any rerun-if line disables Cargo's default "rerun on any change",
-    // so list every input of the firmware here.
-    for path in [
+    esp_firmware_build::stamp_build_id(&[
         "src",
         "ui",
         "vendor",
@@ -10,11 +7,8 @@ fn main() {
         "Cargo.lock",
         "partitions.csv",
         ".cargo",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    // Build-time settings read with option_env!: a new value is a new build.
-    for variable in [
+    ]);
+    esp_firmware_build::rerun_if_env_changed(&[
         "P4_WIFI_SSID",
         "NTP_SERVER",
         "CLOCK_TZ",
@@ -25,6 +19,11 @@ fn main() {
         "MUSIC_ASSISTANT_TOKEN",
         "HOME_ASSISTANT_IP",
         "HOME_ASSISTANT_TOKEN",
+        "HOME_ASSISTANT_WEATHER",
+        "CAMERA_RELAY_IP",
+        "CAMERA_RELAY_TOKEN",
+        "CAMERA_H264_AUTOSTART",
+        "CAMERA_MJPEG_AUTOSTART",
         "REMOTE_LOG_IP",
         "REMOTE_LOG_PORT",
         "ESP_LOG",
@@ -36,20 +35,24 @@ fn main() {
         "SPEAKER_STREAM_SOURCE",
         "SPEAKER_STREAM_PORT",
         "SPEAKER_STREAM_BUFFER_MS",
-    ] {
-        println!("cargo:rerun-if-env-changed={variable}");
+    ]);
+    if std::env::var_os("CARGO_FEATURE_CAMERA_H264").is_none() {
+        linker_be_nice();
     }
-    let build_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("build clock must be after the Unix epoch")
-        .as_millis();
-    println!("cargo:rustc-env=FIRMWARE_BUILD_ID={build_id}");
-    linker_be_nice();
     let password_path = ".cargo/wifi-password";
     println!("cargo:rerun-if-changed={password_path}");
     println!("cargo:rustc-check-cfg=cfg(has_wifi_password)");
     if std::path::Path::new(password_path).is_file() {
         println!("cargo:rustc-cfg=has_wifi_password");
+    }
+    let camera_token_path = ".cargo/camera-relay-token";
+    println!("cargo:rerun-if-changed={camera_token_path}");
+    println!("cargo:rustc-check-cfg=cfg(has_camera_relay_token)");
+    if std::path::Path::new(camera_token_path).is_file() {
+        println!("cargo:rustc-cfg=has_camera_relay_token");
+    }
+    if std::env::var_os("CARGO_FEATURE_CAMERA_H264").is_some() {
+        build_camera_h264();
     }
     slint_build::compile_with_config(
         "ui/demo.slint",
@@ -59,6 +62,57 @@ fn main() {
     .expect("compile Slint demo");
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
+}
+
+fn build_camera_h264() {
+    use std::{env, path::PathBuf, process::Command};
+
+    for variable in ["CAMERA_H264_LIB", "CAMERA_H264_CC", "CAMERA_H264_AR"] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
+    let decoder = PathBuf::from(
+        env::var_os("CAMERA_H264_LIB").expect("set CAMERA_H264_LIB to esp32p4/libtinyh264.a"),
+    );
+    assert!(
+        decoder.is_file(),
+        "CAMERA_H264_LIB must point to libtinyh264.a"
+    );
+    println!("cargo:rerun-if-changed={}", decoder.display());
+    let cc = env::var_os("CAMERA_H264_CC").unwrap_or_else(|| "riscv32-esp-elf-gcc".into());
+    let ar = env::var_os("CAMERA_H264_AR").unwrap_or_else(|| "riscv32-esp-elf-ar".into());
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = output.join("camera_h264_port.o");
+    let archive = output.join("libcamera_h264_port.a");
+    assert!(
+        Command::new(cc)
+            .args([
+                "-march=rv32imafc",
+                "-mabi=ilp32f",
+                "-ffreestanding",
+                "-Os",
+                "-c",
+                "src/camera_h264_port.c",
+                "-o"
+            ])
+            .arg(&object)
+            .status()
+            .expect("run RISC-V C compiler")
+            .success()
+    );
+    assert!(
+        Command::new(ar)
+            .arg("crs")
+            .arg(&archive)
+            .arg(&object)
+            .status()
+            .expect("archive H.264 platform glue")
+            .success()
+    );
+    println!(
+        "cargo:rustc-link-arg-bin=p4-dev-kit={}",
+        decoder.canonicalize().unwrap().display()
+    );
+    println!("cargo:rustc-link-arg-bin=p4-dev-kit={}", archive.display());
 }
 
 fn linker_be_nice() {

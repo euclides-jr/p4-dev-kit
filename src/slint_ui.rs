@@ -1,7 +1,7 @@
-//! Presentation of the music, timer, lights, and phone tabs.
+//! Presentation of the music, timer, lights, phone, and weather tabs.
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, fmt::Write};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 use crate::{
     home_assistant::{self, Connection, LightState, Snapshot},
@@ -12,13 +12,19 @@ use crate::{
 
 slint::include_modules!();
 
+#[path = "camera_ui.rs"]
+mod camera_ui;
 #[path = "library_ui.rs"]
 mod library_ui;
 #[path = "phone_ui.rs"]
 mod phone_ui;
+#[path = "weather_ui.rs"]
+mod weather_ui;
 
+use camera_ui::CameraUi;
 use library_ui::LibraryUi;
 use phone_ui::PhoneUi;
+use weather_ui::WeatherUi;
 
 pub struct Ui {
     screen: PlayerScreen,
@@ -31,12 +37,27 @@ pub struct Ui {
     shown_lights: Option<Snapshot>,
     library: LibraryUi,
     phone: PhoneUi,
+    camera: CameraUi,
+    weather: WeatherUi,
     timezone: TimeZone,
     shown_clock_minute: Option<i64>,
+    local_date: Option<Date>,
 }
 
 impl Ui {
     pub fn new(screen: PlayerScreen) -> Self {
+        #[cfg(feature = "camera-h264")]
+        if option_env!("CAMERA_H264_AUTOSTART") == Some("1") {
+            screen.set_active_tab(5);
+        }
+        // "1" opens the Camera tab at boot; "full" opens it full screen.
+        #[cfg(feature = "camera-mjpeg")]
+        if let Some(autostart @ ("1" | "full")) = option_env!("CAMERA_MJPEG_AUTOSTART") {
+            screen.set_active_tab(5);
+            screen.set_camera_fullscreen(autostart == "full");
+        }
+        #[cfg(feature = "camera-mjpeg")]
+        camera_ui::bind_zoom(&screen);
         screen.on_toggle_playback(|| controller::request_toggle());
         screen.on_previous_track(|| controller::request(Command::Previous));
         screen.on_next_track(|| controller::request(Command::Next));
@@ -75,6 +96,8 @@ impl Ui {
         Self {
             library: LibraryUi::new(&screen),
             phone: PhoneUi::new(&screen),
+            camera: CameraUi::default(),
+            weather: WeatherUi::default(),
             screen,
             track: Track::EMPTY,
             track_generation: u32::MAX,
@@ -87,6 +110,7 @@ impl Ui {
                 TimeZone::UTC
             }),
             shown_clock_minute: None,
+            local_date: None,
         }
     }
 
@@ -129,10 +153,33 @@ impl Ui {
         });
         self.update_progress(state.connected);
         self.update_timer();
-        self.update_lights();
+        let home = home_assistant::snapshot();
+        self.update_lights(home);
         self.update_status();
+        self.weather.update(
+            &self.screen,
+            home.connection,
+            &self.timezone,
+            self.local_date,
+        );
         self.library.update();
         self.phone.update(&self.screen);
+        self.camera.update(&self.screen);
+    }
+
+    pub(super) fn camera_streaming(&self) -> bool {
+        self.camera.streaming()
+    }
+
+    pub(super) fn take_camera_redraw(&mut self) -> bool {
+        self.camera.take_redraw()
+    }
+
+    pub(super) fn draw_camera(
+        &mut self,
+        framebuffer: &mut [slint::platform::software_renderer::Rgb565Pixel],
+    ) {
+        self.camera.draw(framebuffer);
     }
 
     fn update_status(&mut self) {
@@ -153,14 +200,14 @@ impl Ui {
             return;
         };
         let local = self.timezone.to_datetime(timestamp);
+        self.local_date = Some(local.date());
         let mut text = ClockText::default();
         let _ = write!(text, "{:02}:{:02}", local.hour(), local.minute());
         self.screen.set_current_time(text.as_str().into());
         self.shown_clock_minute = Some(minute);
     }
 
-    fn update_lights(&mut self) {
-        let snapshot = home_assistant::snapshot();
+    fn update_lights(&mut self, snapshot: Snapshot) {
         if self.shown_lights == Some(snapshot) {
             return;
         }

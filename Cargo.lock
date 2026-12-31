@@ -1718,6 +1718,11 @@ dependencies = [
 [[package]]
 name = "esp-audio-common"
 version = "0.1.0"
+dependencies = [
+ "curve25519-dalek",
+ "serde",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "esp-backtrace"
@@ -1762,6 +1767,32 @@ dependencies = [
  "serde",
  "serde_yaml",
  "somni-expr",
+]
+
+[[package]]
+name = "esp-firmware-build"
+version = "0.1.0"
+
+[[package]]
+name = "esp-firmware-common"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-executor",
+ "embassy-futures",
+ "embassy-net",
+ "embassy-sync 0.8.0",
+ "embassy-time",
+ "embedded-io-async 0.7.0",
+ "esp-alloc",
+ "esp-audio-common",
+ "esp-backtrace",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "esp-println",
+ "esp-storage",
+ "log",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4292,6 +4323,8 @@ dependencies = [
  "esp-audio-common",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
+ "esp-firmware-build",
+ "esp-firmware-common",
  "esp-hal",
  "esp-hosted",
  "esp-println",
@@ -4302,6 +4335,7 @@ dependencies = [
  "jiff",
  "log",
  "micropb",
+ "miniz_oxide 0.8.9",
  "rtos-trace",
  "sdio",
  "serde",

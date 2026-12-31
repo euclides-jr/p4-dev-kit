@@ -22,6 +22,7 @@ const MAX_RESPONSE: usize = 32 * 1024;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Device {
     pub id: String,
+    display_name: Option<String>,
     pub online: bool,
     room: Option<String>,
     active_room: Option<String>,
@@ -32,6 +33,14 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    pub(crate) fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.id)
+    }
+
     pub(crate) fn available(&self) -> bool {
         self.online && self.room.is_none() && self.active_room.is_none() && !self.pending
     }
@@ -59,6 +68,10 @@ pub(crate) enum CallProgress {
 impl Directory {
     fn device(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|device| device.id == id)
+    }
+
+    pub(crate) fn device_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.device(id).map_or(id, Device::label)
     }
 
     pub(crate) fn local_device(&self) -> Option<&Device> {
@@ -203,7 +216,7 @@ async fn control_call(
             if !directory.can_dial(&target) {
                 return Err(Error::Unavailable);
             }
-            let body = dial_body(&target);
+            let body = dial_body(&target, directory.device_label(&target));
             let path = "/api/satellites/calls";
             match exchange(stack, address, "POST", path, &body).await?.status {
                 201 => Ok(()),
@@ -226,10 +239,10 @@ async fn control_call(
     }
 }
 
-fn dial_body(target: &str) -> String {
+fn dial_body(target: &str, name: &str) -> String {
     use alloc::string::ToString as _;
     json!({
-        "name": target,
+        "name": name,
         "ids": [LOCAL_ID, target],
         "includeOperator": false,
     })

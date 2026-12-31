@@ -71,7 +71,9 @@ impl Sampler {
     }
 
     pub fn report(&mut self, frames: u32) {
-        if clock_us() - self.time_us < 5_000_000 {
+        // Every 5 s while drawing (frame rate), once a minute when idle.
+        let waiting = clock_us() - self.time_us;
+        if waiting < 5_000_000 || (frames == self.frames && self.warmed_up && waiting < 60_000_000) {
             return;
         }
         let (now, scheduled) = snapshot();

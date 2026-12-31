@@ -34,8 +34,9 @@ MEMORY
     */
     dram2_seg ( RW ): ORIGIN = ORIGIN(RAM) + LENGTH(RAM), len = 0x4ffbefc0 - (ORIGIN(RAM) + LENGTH(RAM))
 
-    /* External flash (XIP via cache); +0x20 skips the IDF app image header. */
-    ROM : ORIGIN = 0x40000000 + 0x20, LENGTH = 0x400000 - 0x20
+    /* External flash XIP window (0x40000000..0x44000000 on ESP32-P4).
+       Allow up to 8 MiB within the factory partition; skip the app image header. */
+    ROM : ORIGIN = 0x40000000 + 0x20, LENGTH = 0x800000 - 0x20
 
     /* LP SRAM (32 KB, persists over deep sleep).
 

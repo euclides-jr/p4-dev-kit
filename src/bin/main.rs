@@ -37,6 +37,27 @@ mod alarm;
 #[path = "../app.rs"]
 mod app;
 
+#[path = "../camera.rs"]
+mod camera;
+
+#[cfg(feature = "camera-h264")]
+#[path = "../camera_h264.rs"]
+mod camera_h264;
+
+#[cfg(feature = "camera-mjpeg")]
+#[path = "../camera_mjpeg.rs"]
+mod camera_mjpeg;
+
+#[cfg(feature = "camera-mjpeg")]
+#[allow(dead_code)]
+#[path = "../jpeg_hw.rs"]
+mod jpeg_hw;
+
+#[cfg(all(feature = "camera-mjpeg", feature = "camera-h264"))]
+compile_error!(
+    "camera-h264 replaces the default camera-mjpeg: build with --no-default-features --features ppa-preview-sleep,camera-h264"
+);
+
 #[path = "../board.rs"]
 mod board;
 
@@ -61,6 +82,9 @@ mod music_library;
 #[path = "../home_assistant.rs"]
 mod home_assistant;
 
+#[path = "../weather.rs"]
+mod weather;
+
 #[path = "../websocket.rs"]
 mod websocket;
 
@@ -72,8 +96,6 @@ mod wifi;
 
 #[path = "../crash.rs"]
 mod crash;
-#[path = "../log_line.rs"]
-mod log_line;
 #[path = "../mic.rs"]
 mod mic;
 #[path = "../remote_log.rs"]

@@ -1,3 +1,67 @@
+import { CurrentWeather, ForecastDay, WeatherPanel } from "weather.slint";
+
+struct IconBar { x: int, y: int, w: int, h: int }
+
+// Toggles the camera between the panel and full screen. Over live video the
+// firmware draws the same circle and bars (src/camera_ui.rs keeps a copy).
+component FullscreenButton inherits Rectangle {
+    in property <bool> fullscreen: false;
+    callback activated();
+
+    accessible-role: button;
+    accessible-label: root.fullscreen ? "Exit full screen" : "Full screen";
+    width: 56px;
+    height: 56px;
+    border-radius: 28px;
+    background: touch.pressed ? #ffffff40 : #0000008c;
+
+    // Corner brackets on a 24px grid: outward to expand, inward to collapse.
+    for bar in root.fullscreen ? [
+        { x: 0, y: 5, w: 8, h: 3 }, { x: 5, y: 0, w: 3, h: 8 },
+        { x: 16, y: 5, w: 8, h: 3 }, { x: 16, y: 0, w: 3, h: 8 },
+        { x: 0, y: 16, w: 8, h: 3 }, { x: 5, y: 16, w: 3, h: 8 },
+        { x: 16, y: 16, w: 8, h: 3 }, { x: 16, y: 16, w: 3, h: 8 },
+    ] : [
+        { x: 0, y: 0, w: 8, h: 3 }, { x: 0, y: 0, w: 3, h: 8 },
+        { x: 16, y: 0, w: 8, h: 3 }, { x: 21, y: 0, w: 3, h: 8 },
+        { x: 0, y: 21, w: 8, h: 3 }, { x: 0, y: 16, w: 3, h: 8 },
+        { x: 16, y: 21, w: 8, h: 3 }, { x: 21, y: 16, w: 3, h: 8 },
+    ]: Rectangle {
+        x: 16px + bar.x * 1px;
+        y: 16px + bar.y * 1px;
+        width: bar.w * 1px;
+        height: bar.h * 1px;
+        background: #ffffff;
+    }
+
+    touch := TouchArea {
+        clicked => { root.activated(); }
+    }
+}
+
+// Taps (double-tap zooms, detected in camera_ui.rs) and drags (pan) on the video.
+// Positions are fractions of the video area, the drag measured from the press.
+// TouchArea's double-clicked never fires here: the board ends every touch with
+// PointerExited, which resets Slint's click count.
+component CameraTouch inherits TouchArea {
+    callback tap(float, float);
+    callback pan-start();
+    callback pan(float, float);
+
+    clicked => {
+        root.tap(self.mouse-x / self.width, self.mouse-y / self.height);
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down {
+            root.pan-start();
+        }
+    }
+    moved => {
+        root.pan((self.mouse-x - self.pressed-x) / self.width,
+            (self.mouse-y - self.pressed-y) / self.height);
+    }
+}
+
 component TransportButton inherits Rectangle {
     in property <bool> enabled: false;
     in property <bool> primary: false;
@@ -333,6 +397,17 @@ export component PlayerScreen inherits Window {
     in property <[LightTileState]> lights;
     in property <string> lights-status;
     callback light-toggle(int);
+    in property <string> weather-status;
+    in property <CurrentWeather> current-weather;
+    in property <bool> current-weather-available;
+    in property <[ForecastDay]> forecast-days;
+    out property <bool> camera-active: root.active-tab == 5;
+    in property <string> camera-status: "Opening camera…";
+    // Full-screen video; the firmware clears it when the Camera tab closes.
+    in-out property <bool> camera-fullscreen: false;
+    callback camera-tap(float, float);
+    callback camera-pan-start();
+    callback camera-pan(float, float);
     in property <string> current-time: "--:--";
     in property <bool> wifi-connected: false;
     in property <[LibraryRow]> library-items;
@@ -661,6 +736,70 @@ export component PlayerScreen inherits Window {
         }
     }
 
+    if root.camera-active: Rectangle {
+        x: 16px;
+        y: 72px;
+        width: parent.width - 160px;
+        height: parent.height - 88px;
+        border-radius: 24px;
+        background: #172231;
+        border-width: 2px;
+        border-color: #27364a;
+
+        Text {
+            x: 28px;
+            y: 12px;
+            text: "Camera";
+            font-size: 30px;
+            font-weight: 600;
+            color: #edf5ff;
+        }
+        Rectangle {
+            x: 16px;
+            y: 58px;
+            width: parent.width - 32px;
+            height: parent.height - self.y - 16px;
+            // Changing the backdrop invalidates the video area when a stream ends.
+            background: root.camera-status == "" ? #080f19 : #0a111d;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.camera-status;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-size: 25px;
+                color: #9eb0c6;
+            }
+            // The centred 960x544 video.
+            CameraTouch {
+                x: (parent.width - 960px) / 2;
+                y: (parent.height - 544px) / 2;
+                width: 960px;
+                height: 544px;
+                tap(x, y) => { root.camera-tap(x, y); }
+                pan-start => { root.camera-pan-start(); }
+                pan(x, y) => { root.camera-pan(x, y); }
+            }
+            // Top-right corner of the video.
+            FullscreenButton {
+                x: (parent.width - 960px) / 2 + 960px - 16px - self.width;
+                y: (parent.height - 544px) / 2 + 16px;
+                activated => { root.camera-fullscreen = true; }
+            }
+        }
+    }
+
+    if root.active-tab == 4: WeatherPanel {
+        x: 16px;
+        y: 72px;
+        width: parent.width - 160px;
+        height: parent.height - 88px;
+        status: root.weather-status;
+        current: root.current-weather;
+        has-current: root.current-weather-available;
+        days: root.forecast-days;
+    }
+
     if root.active-tab == 0: ListPanel {
         area-width: parent.width - 128px;
         area-height: parent.height;
@@ -934,6 +1073,51 @@ export component PlayerScreen inherits Window {
             selected: root.active-tab == 3;
             indicator: root.intercom-in-call;
             activated => { root.active-tab = 3; }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 488px;
+            icon: @image-url("icons/weather/cloud.png");
+            label: "Weather";
+            selected: root.active-tab == 4;
+            activated => { root.active-tab = 4; }
+        }
+        SidebarTab {
+            x: 16px;
+            y: 600px;
+            icon: @image-url("icons/camera.png");
+            label: "Camera";
+            selected: root.camera-active;
+            activated => { root.active-tab = 5; }
+        }
+    }
+
+    if root.camera-active && root.camera-fullscreen: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        // Also keeps touches away from the hidden tabs underneath.
+        CameraTouch {
+            tap(x, y) => { root.camera-tap(x, y); }
+            pan-start => { root.camera-pan-start(); }
+            pan(x, y) => { root.camera-pan(x, y); }
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.camera-status;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 25px;
+            color: #9eb0c6;
+        }
+        FullscreenButton {
+            x: parent.width - 16px - self.width;
+            y: 16px;
+            fullscreen: true;
+            activated => { root.camera-fullscreen = false; }
         }
     }
 

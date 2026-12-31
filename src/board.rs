@@ -246,7 +246,9 @@ async fn run_display(
         }
         let now = embassy_time::Instant::now();
         if now >= report_at {
-            log::info!("Display scanout underrun checks in last 5 s: {underrun_checks}");
+            if underrun_checks > 0 {
+                log::warn!("Display scanout underrun checks in last 5 s: {underrun_checks}");
+            }
             underrun_checks = 0;
             report_at = now + Duration::from_secs(5);
         }
@@ -265,6 +267,10 @@ async fn run_display(
                 display.wait_for_vsync_async().await;
             }
             app.presented();
+            // VSYNC already paces drawn frames; keep the camera stream at its own rate.
+            if app.camera_streaming() {
+                continue;
+            }
         }
         Timer::after_millis(16).await;
     }

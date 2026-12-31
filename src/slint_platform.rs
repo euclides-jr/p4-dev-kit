@@ -82,7 +82,15 @@ impl Display {
         self.window.dispatch_event(event);
     }
 
-    pub fn draw(&mut self, framebuffer: &mut [u8]) -> bool {
+    pub fn request_redraw(&self) {
+        WindowAdapter::request_redraw(self.window.as_ref());
+    }
+
+    pub fn draw(
+        &mut self,
+        framebuffer: &mut [u8],
+        overlay: impl FnOnce(&mut [Rgb565Pixel]),
+    ) -> bool {
         slint::platform::update_timers_and_animations();
         // The scanout buffers are aligned and use the same RGB565 layout as Slint.
         let pixels = unsafe {
@@ -94,6 +102,7 @@ impl Display {
         self.window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(RenderingRotation::Rotate90);
             renderer.render(pixels, WIDTH);
+            overlay(pixels);
         })
     }
 }

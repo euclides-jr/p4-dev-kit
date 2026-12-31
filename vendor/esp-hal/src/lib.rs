@@ -430,6 +430,31 @@ pub mod trapframe {
 // be directly exposed.
 mod soc;
 
+/// Data cache range maintenance for application-managed DMA buffers.
+///
+/// These share the HAL's lock for the P4 cache synchronization engine, so they
+/// are safe to call while HAL drivers on the other core maintain their buffers.
+#[cfg(esp32p4)]
+#[doc(hidden)]
+pub mod cache {
+    /// Writes dirty L1/L2 data cache lines covering the range back to memory.
+    ///
+    /// # Safety
+    /// The range must belong to live memory owned by the caller.
+    pub unsafe fn writeback_addr(addr: u32, size: u32) {
+        unsafe { crate::soc::cache_writeback_addr(addr, size) }
+    }
+
+    /// Discards L1/L2 data cache lines covering the range.
+    ///
+    /// # Safety
+    /// The range must belong to live memory owned by the caller, and must not
+    /// hold CPU writes that have not been written back yet.
+    pub unsafe fn invalidate_addr(addr: u32, size: u32) {
+        unsafe { crate::soc::cache_invalidate_addr(addr, size) }
+    }
+}
+
 // Some PAC-related utility
 use crate::pac::generic::{Readable, Reg, Resettable, W, Writable};
 

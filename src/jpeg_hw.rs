@@ -13,10 +13,13 @@ use esp32p4::{HP_SYS_CLKRST, JPEG, PPA};
 #[path = "jpeg_tables.rs"]
 mod tables;
 
-const WIDTH: usize = crate::uvc::WIDTH as usize;
-const HEIGHT: usize = crate::uvc::HEIGHT as usize;
-const MAX_SCAN: usize = crate::uvc::MAX_FRAME_BYTES;
-const MAX_PIXELS: usize = WIDTH * HEIGHT;
+const WIDTH: usize = crate::camera_mjpeg::WIDTH;
+const HEIGHT: usize = crate::camera_mjpeg::HEIGHT;
+const MAX_SCAN: usize = crate::camera_mjpeg::MAX_FRAME_BYTES;
+/// Largest picture: the whole panel in scanout orientation.
+const MAX_WIDTH: usize = crate::waveshare_5dsi_touch_a::WIDTH;
+const MAX_HEIGHT: usize = crate::waveshare_5dsi_touch_a::HEIGHT;
+const MAX_PIXELS: usize = MAX_WIDTH * MAX_HEIGHT;
 const DMA2D_BASE: usize = 0x5008_8000;
 const DMA2D_CLOCK: usize = 0xa04;
 const TX: usize = 0;
@@ -33,6 +36,8 @@ const TX_TRIGGER: usize = 0x38;
 const TX_DESCRIPTOR_PORT_BLOCK: usize = 0x6c;
 const RX_TRIGGER: usize = 0x53c;
 const RX_COLOR: usize = 0x54c;
+const TX_COLOR: usize = 0x48;
+const TX_SCRAMBLE: usize = 0x4c;
 const RX_SCRAMBLE: usize = 0x550;
 const RX_COLOR_PARAMS: usize = 0x554;
 const CHANNEL_RESET: u32 = 1 << 24;
@@ -57,11 +62,22 @@ fn ppa_preview_interrupt() {
 #[repr(C, align(128))]
 struct Aligned<T>(T);
 
+struct Target {
+    address: u32,
+    /// A framebuffer the picture must exactly fill; `None` for the internal buffer.
+    frame: Option<(usize, usize)>,
+    little_endian: bool,
+    /// Cache-line-aligned range covering every byte the decoder may write.
+    cache: (u32, u32),
+}
+
 pub struct Decoder {
     scan: Box<Aligned<[u8; MAX_SCAN]>>,
     pixels: Box<Aligned<[u16; MAX_PIXELS]>>,
     tx_descriptor: Aligned<[u32; 6]>,
     rx_descriptor: Aligned<[u32; 6]>,
+    /// Width and height of the picture in the internal buffer.
+    size: (usize, usize),
 }
 
 #[derive(Debug)]
@@ -69,6 +85,7 @@ pub enum Error {
     Unsupported,
     InvalidHeader,
     Transfer { jpeg: u32, dma_tx: u32, dma_rx: u32 },
+    Copy { dma_tx: u32, dma_rx: u32 },
 }
 
 impl core::fmt::Display for Error {
@@ -86,6 +103,9 @@ impl core::fmt::Display for Error {
                     "JPEG status {jpeg:#x}, DMA TX {dma_tx:#x}, RX {dma_rx:#x}"
                 )
             }
+            Self::Copy { dma_tx, dma_rx } => {
+                write!(f, "framebuffer copy DMA TX {dma_tx:#x}, RX {dma_rx:#x}")
+            }
         }
     }
 }
@@ -100,6 +120,8 @@ struct Header<'a> {
     quant: [Option<&'a [u8]>; 4],
     huffman: [Huffman<'a>; 4],
     components: [[u8; 3]; 3],
+    width: usize,
+    height: usize,
     restart: u16,
     scan: &'a [u8],
 }
@@ -129,6 +151,8 @@ impl<'a> Header<'a> {
                 },
             ],
             components: [[0; 3]; 3],
+            width: 0,
+            height: 0,
             restart: 0,
             scan: &[],
         };
@@ -163,8 +187,10 @@ impl<'a> Header<'a> {
                     let [8, h0, h1, w0, w1, 3, components @ ..] = data else {
                         return Err(Error::Unsupported);
                     };
-                    if usize::from(u16::from_be_bytes([*w0, *w1])) != WIDTH
-                        || usize::from(u16::from_be_bytes([*h0, *h1])) != HEIGHT
+                    header.width = usize::from(u16::from_be_bytes([*w0, *w1]));
+                    header.height = usize::from(u16::from_be_bytes([*h0, *h1]));
+                    if !(16..=MAX_WIDTH).contains(&header.width)
+                        || !(16..=MAX_HEIGHT).contains(&header.height)
                         || components.len() != 9
                     {
                         return Err(Error::Unsupported);
@@ -208,7 +234,8 @@ impl<'a> Header<'a> {
                         u16::from_be_bytes(data.try_into().map_err(|_| Error::InvalidHeader)?);
                 }
                 0xda => {
-                    if !matches!(data, [3, _, _, _, _, _, _, 0, 63, 0])
+                    if header.width == 0
+                        || !matches!(data, [3, _, _, _, _, _, _, 0, 63, 0])
                         || !matches!(
                             header.components,
                             [[_, 0x11 | 0x21 | 0x22, _], [_, 0x11, _], [_, 0x11, _]]
@@ -265,11 +292,167 @@ impl Decoder {
             pixels: zeroed_buffer(),
             tx_descriptor: Aligned([0; 6]),
             rx_descriptor: Aligned([0; 6]),
+            size: (0, 0),
         }
     }
 
-    pub fn decode(&mut self, frame: &[u8]) -> Result<&[u16], Error> {
+    /// Decode into the internal buffer as big-endian RGB565; returns (width, height).
+    pub fn decode(&mut self, frame: &[u8]) -> Result<(usize, usize), Error> {
+        self.decode_buffered(frame, false)
+    }
+
+    /// Decode into the internal buffer as little-endian RGB565; returns (width, height).
+    pub fn decode_little_endian(&mut self, frame: &[u8]) -> Result<(usize, usize), Error> {
+        self.decode_buffered(frame, true)
+    }
+
+    fn decode_buffered(&mut self, frame: &[u8], little_endian: bool) -> Result<(usize, usize), Error> {
+        let pixels = self.pixels.0.as_mut_ptr() as u32;
+        self.size = (0, 0);
+        self.size = self.run(
+            frame,
+            Target {
+                address: pixels,
+                frame: None,
+                little_endian,
+                cache: (pixels, (MAX_PIXELS * 2) as u32),
+            },
+        )?;
+        Ok(self.size)
+    }
+
+    /// Decode as little-endian RGB565 into a panel framebuffer, with the picture's
+    /// top-left corner at (x, y). A picture that fills the whole framebuffer is
+    /// decoded straight into it. Smaller pictures go through the internal buffer
+    /// and a DMA2D 2D copy, because the JPEG RX path can only fill a buffer of
+    /// exactly the picture's size.
+    pub fn decode_into(
+        &mut self,
+        jpeg: &[u8],
+        framebuffer: &mut [u8],
+        panel_width: usize,
+        panel_height: usize,
+        x: usize,
+        y: usize,
+    ) -> Result<(), Error> {
+        if framebuffer.len() != panel_width * panel_height * 2
+            || !framebuffer.as_ptr().addr().is_multiple_of(128)
+        {
+            return Err(Error::Unsupported);
+        }
+        let header = Header::parse(jpeg)?;
+        let (width, height) = (header.width, header.height);
+        if x > panel_width.saturating_sub(width) || y > panel_height.saturating_sub(height) {
+            return Err(Error::Unsupported);
+        }
+        if (width, height) == (panel_width, panel_height) {
+            let address = framebuffer.as_mut_ptr() as u32;
+            self.run(
+                jpeg,
+                Target {
+                    address,
+                    frame: Some((panel_width, panel_height)),
+                    little_endian: true,
+                    cache: (address, framebuffer.len() as u32),
+                },
+            )?;
+            return Ok(());
+        }
+        self.decode_little_endian(jpeg)?;
+        self.copy_into(framebuffer, panel_width, panel_height, x, y)
+    }
+
+    fn copy_into(
+        &mut self,
+        framebuffer: &mut [u8],
+        panel_width: usize,
+        panel_height: usize,
+        x: usize,
+        y: usize,
+    ) -> Result<(), Error> {
+        // DMA2D TX/RX channel 1 (shared with the PPA, which this decoder also owns).
+        const M2M_TX: usize = 0x100;
+        const M2M_RX: usize = 0x600;
+        const PERI_SEL_M2M: u32 = 4;
+        const MEM_TRANS: u32 = 1;
+        const COLOR_BYPASS: u32 = 7 << 3;
+        const DMA_OWNER_2D_EOF: u32 = (1 << 31) | (1 << 30) | (1 << 29);
+        const RGB565: u32 = 3 << 28;
+        let (width, height) = self.size;
+        // Only the rows the copy writes need Slint's CPU stores published first;
+        // whole cache lines are written back, so neighbouring pixels survive.
+        let row_bytes = panel_width * 2;
+        let first = (y * row_bytes) & !127;
+        let last = ((y + height) * row_bytes)
+            .next_multiple_of(128)
+            .min(framebuffer.len());
+        let region = framebuffer.as_ptr() as u32 + first as u32;
+        let region_len = (last - first) as u32;
+
+        self.tx_descriptor.0 = [
+            DMA_OWNER_2D_EOF | ((width as u32) << 14) | height as u32,
+            RGB565 | ((width as u32) << 14) | height as u32,
+            0,
+            self.pixels.0.as_ptr() as u32,
+            0,
+            0,
+        ];
+        self.rx_descriptor.0 = [
+            DMA_OWNER_2D_EOF | ((width as u32) << 14) | height as u32,
+            RGB565 | ((panel_width as u32) << 14) | panel_height as u32,
+            ((x as u32) << 14) | y as u32,
+            framebuffer.as_mut_ptr() as u32,
+            0,
+            0,
+        ];
+        dma_write(M2M_TX + CH_CONFIG, BURST_CONFIG | (3 << 9) | (1 << 1));
+        dma_write(M2M_RX + CH_CONFIG, BURST_CONFIG | (3 << 9) | MEM_TRANS);
+        dma_write(M2M_TX + TX_TRIGGER, PERI_SEL_M2M);
+        dma_write(M2M_RX + RX_TRIGGER - RX, PERI_SEL_M2M);
+        dma_write(M2M_TX + TX_COLOR, COLOR_BYPASS);
+        dma_write(M2M_RX + RX_COLOR - RX, COLOR_BYPASS);
+        dma_write(M2M_TX + TX_SCRAMBLE, 0);
+        dma_write(M2M_RX + RX_SCRAMBLE - RX, 0);
+        writeback(region, region_len, true);
+        let tx = &raw mut self.tx_descriptor as u32;
+        let rx = &raw mut self.rx_descriptor as u32;
+        writeback(tx, 128, false);
+        writeback(rx, 128, false);
+        fence(Ordering::SeqCst);
+        dma_write(M2M_TX + CH_LINK_ADDRESS, tx);
+        dma_write(M2M_RX + CH_LINK_ADDRESS, rx);
+        dma_write(M2M_RX + CH_LINK_CONTROL, 1 << 22);
+        dma_write(M2M_TX + CH_LINK_CONTROL, 1 << 21);
+        let started = Instant::now();
+        let result = loop {
+            let dma_rx = dma_read(M2M_RX + CH_INT_RAW);
+            let dma_tx = dma_read(M2M_TX + CH_INT_RAW);
+            if dma_rx & 0xc != 0
+                || dma_tx & 4 != 0
+                || started.elapsed() >= Duration::from_millis(100)
+            {
+                break Err(Error::Copy { dma_tx, dma_rx });
+            }
+            if dma_rx & (1 << 1) != 0 {
+                break Ok(());
+            }
+            core::hint::spin_loop();
+        };
+        stop_dma(M2M_TX, M2M_RX);
+        dma_write(M2M_RX + CH_CONFIG, 0);
+        // SAFETY: The region was written back before DMA and the channels are stopped.
+        unsafe { esp_hal::cache::invalidate_addr(region, region_len) };
+        fence(Ordering::SeqCst);
+        result
+    }
+
+    /// Decode into `target`; returns the picture's (width, height).
+    fn run(&mut self, frame: &[u8], target: Target) -> Result<(usize, usize), Error> {
         let header = Header::parse(frame)?;
+        let (width, height) = (header.width, header.height);
+        if target.frame.is_some_and(|size| size != (width, height)) {
+            return Err(Error::Unsupported);
+        }
         let scan_len = header.scan.len();
         let scan = self
             .scan
@@ -283,7 +466,7 @@ impl Decoder {
             0x21 => (32, 8, 1, 0),
             _ => (32, 16, 2, 0),
         };
-        if HEIGHT % block_height != 0 || WIDTH % 16 != 0 {
+        if height % block_height != 0 || width % 16 != 0 {
             return Err(Error::Unsupported);
         }
         configure_jpeg(&header);
@@ -301,11 +484,12 @@ impl Decoder {
             0,
             0,
         ];
+        // In multiple-block mode the RX picture size must equal the decoded picture.
         self.rx_descriptor.0 = [
             DMA_OWNER | MODE_2D | ((block_width as u32) << 14) | block_height as u32,
-            RGB565 | ((WIDTH as u32) << 14) | HEIGHT as u32,
+            RGB565 | ((width as u32) << 14) | height as u32,
             MULTIPLE_BLOCKS,
-            self.pixels.0.as_mut_ptr() as u32,
+            target.address,
             0,
             0,
         ];
@@ -313,13 +497,13 @@ impl Decoder {
         dma_write(RX + CH_CONFIG, BURST_CONFIG | (macroblock << 9) | (1 << 16));
         dma_write(TX_TRIGGER, 0);
         dma_write(RX_TRIGGER, 0);
-        configure_rgb565(input_color);
+        configure_rgb565(input_color, target.little_endian);
         writeback(
             scan.as_ptr() as u32,
             scan_len.next_multiple_of(128) as u32,
             true,
         );
-        writeback(self.pixels.0.as_ptr() as u32, (MAX_PIXELS * 2) as u32, true);
+        writeback(target.cache.0, target.cache.1, true);
         let tx = &raw mut self.tx_descriptor as u32;
         let rx = &raw mut self.rx_descriptor as u32;
         writeback(tx, 128, false);
@@ -353,18 +537,21 @@ impl Decoder {
             core::hint::spin_loop();
         };
         stop_dma(TX, RX);
-        // SAFETY: The DMA target is aligned and isolated from other allocations.
-        // Both DMA channels have stopped, and CPU access resumes after invalidation.
-        critical_section::with(|_| unsafe {
-            Cache_Invalidate_Addr(
-                (1 << 4) | (1 << 5),
-                self.pixels.0.as_ptr() as u32,
-                (MAX_PIXELS * 2) as u32,
-            )
-        });
+        // SAFETY: The range was written back before DMA, both channels have
+        // stopped, and CPU access resumes after invalidation.
+        unsafe { esp_hal::cache::invalidate_addr(target.cache.0, target.cache.1) };
         fence(Ordering::SeqCst);
-        result?;
-        Ok(&self.pixels.0)
+        result.map(|()| (width, height))
+    }
+
+    /// The picture in the internal buffer, `size().0` pixels per row.
+    pub fn pixels(&self) -> &[u16] {
+        &self.pixels.0[..self.size.0 * self.size.1]
+    }
+
+    /// Width and height of the picture in the internal buffer.
+    pub fn size(&self) -> (usize, usize) {
+        self.size
     }
 
     /// Scale the decoded RGB565 frame by half into the DSI back buffer.
@@ -629,9 +816,7 @@ impl Decoder {
         stop_dma(PPA_TX, PPA_RX);
         // SAFETY: The affected range contains full cache lines, and CPU writes
         // were flushed before DMA. The peripheral has stopped.
-        critical_section::with(|_| unsafe {
-            Cache_Invalidate_Addr((1 << 4) | (1 << 5), address, length)
-        });
+        unsafe { esp_hal::cache::invalidate_addr(address, length) };
         fence(Ordering::SeqCst);
 
         let first = (y * PANEL_WIDTH + x) * 2;
@@ -661,23 +846,23 @@ impl Drop for PreviewTransfer<'_> {
         stop_dma(PPA_TX, PPA_RX);
         // SAFETY: The complete, cache-line-aligned frame is exclusively borrowed,
         // CPU writes were flushed before starting DMA, and the channels are stopped.
-        critical_section::with(|_| unsafe {
-            Cache_Invalidate_Addr(
-                (1 << 4) | (1 << 5),
-                self.frame.as_ptr() as u32,
-                self.frame.len() as u32,
-            )
-        });
+        unsafe { esp_hal::cache::invalidate_addr(self.frame.as_ptr() as u32, self.frame.len() as u32) };
         fence(Ordering::SeqCst);
     }
 }
 
 fn zeroed_buffer<const N: usize, T: Copy + Default>() -> Box<Aligned<[T; N]>> {
-    let mut buffer = Box::<Aligned<[T; N]>>::new_uninit();
-    // SAFETY: Used only for u8 and u16, for which the all-zero pattern is valid.
+    let layout = core::alloc::Layout::new::<Aligned<[T; N]>>();
+    // SAFETY: The layout is nonzero. HEAP is the global allocator, so Box frees
+    // this PSRAM allocation with the same layout. Used only for u8 and u16, for
+    // which the all-zero pattern is valid.
     unsafe {
-        buffer.as_mut_ptr().write_bytes(0, 1);
-        buffer.assume_init()
+        let memory = esp_alloc::HEAP
+            .alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
+            .cast::<Aligned<[T; N]>>();
+        assert!(!memory.is_null(), "JPEG decoder buffers need PSRAM");
+        memory.cast::<u8>().write_bytes(0, layout.size());
+        Box::from_raw(memory)
     }
 }
 
@@ -700,7 +885,12 @@ fn configure_jpeg(header: &Header<'_>) {
     jpeg.int_clr().write(|w| unsafe { w.bits(u32::MAX) });
     jpeg.pic_size().reset();
     jpeg.pic_size()
-        .write(|w| unsafe { w.ha().bits(WIDTH as u16).va().bits(HEIGHT as u16) });
+        .write(|w| unsafe {
+            w.ha()
+                .bits(header.width as u16)
+                .va()
+                .bits(header.height as u16)
+        });
     jpeg.decode_conf().write(|w| unsafe {
         w.component_num()
             .bits(3)
@@ -801,9 +991,11 @@ fn configure_jpeg(header: &Header<'_>) {
     }
 }
 
-fn configure_rgb565(input: u32) {
+fn configure_rgb565(input: u32, little_endian: bool) {
     dma_write(RX_COLOR, (input << 3) | (1 << 2));
-    dma_write(RX_SCRAMBLE, 1 << 3);
+    // Post-conversion scramble: BYTE2-1-0 emits little-endian RGB565 and
+    // BYTE2-0-1 big-endian (ESP-IDF's BGR and RGB element orders).
+    dma_write(RX_SCRAMBLE, if little_endian { 0 } else { 1 << 3 });
     // JPEG full-range YCbCr-to-RGB coefficients in the DMA2D fixed-point layout.
     for (row, [a, b, c, d]) in [
         [256_i32, 0, 359, -45952],
@@ -855,17 +1047,9 @@ fn dma_read(offset: usize) -> u32 {
     unsafe { ((DMA2D_BASE + offset) as *const u32).read_volatile() }
 }
 
-unsafe extern "C" {
-    fn Cache_WriteBack_Addr(bus: u32, address: u32, size: u32);
-    fn Cache_Invalidate_Addr(bus: u32, address: u32, size: u32);
-}
-
-fn writeback(address: u32, size: u32, psram: bool) {
+fn writeback(address: u32, size: u32, _psram: bool) {
     // SAFETY: Callers pass a live, cache-line-aligned DMA allocation and its size.
-    critical_section::with(|_| unsafe {
-        Cache_WriteBack_Addr(1 << 4, address, size);
-        if psram {
-            Cache_WriteBack_Addr(1 << 5, address, size);
-        }
-    });
+    // The HAL serializes this with its own cache maintenance on the other core
+    // and selects the L2 bus from the address.
+    unsafe { esp_hal::cache::writeback_addr(address, size) };
 }

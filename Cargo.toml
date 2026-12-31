@@ -5,25 +5,32 @@ rust-version = "1.95"
 version      = "0.1.0"
 
 [features]
-default = ["ppa-preview-sleep"]
+default = ["ppa-preview-sleep", "camera-mjpeg"]
 ppa-preview-sleep = []
+camera-h264 = []
+# Camera tab: hardware-decoded MJPEG from the relay's /stream.mjpeg. The camera-h264
+# experiment needs `--no-default-features --features ppa-preview-sleep,camera-h264`.
+camera-mjpeg = []
 
 [[bin]]
 name = "p4-dev-kit"
 path = "./src/bin/main.rs"
 
 [build-dependencies]
+esp-firmware-build = { path = "../esp-firmware-build" }
 slint-build = "=1.15.1"
 
 [dependencies]
-esp-audio-common = { path = "../esp-audio-common" }
+esp-audio-common = { path = "../esp-audio-common", features = ["serde"] }
+esp-firmware-common = { path = "../esp-firmware-common", features = ["esp32p4", "hello"] }
 log = "0.4"
 embedded-io-async = "0.7"
 jiff = { version = "0.2", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22", default-features = false }
 sha1 = { version = "0.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
+miniz_oxide = { version = "0.8.9", default-features = false }
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-curve25519", "use-sha2"] }
 slint = { version = "=1.15.1", default-features = false, features = ["compat-1-2", "unsafe-single-threaded", "libm", "renderer-software"] }
 i-slint-renderer-software = { version = "=1.15.1", default-features = false, features = ["experimental"] }
@@ -98,6 +105,9 @@ overflow-checks = false
 [profile.dev.package.smoltcp]
 opt-level = 3
 [profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
 opt-level = 3
 
 [profile.dev.package.embassy-net]

@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ELF = ROOT / "target/riscv32imafc-unknown-none-elf/debug/p4-dev-kit"
-# Mirrors src/crash_record.rs.
+# Mirrors esp-audio-common/src/crash_record.rs.
 RECORD_SIZE = 1024
 MAX_FRAMES = 16
 TEXT = 32 + 4 * MAX_FRAMES

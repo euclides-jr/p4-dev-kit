@@ -1,4 +1,4 @@
-//! Home Assistant light controls on the local network.
+//! Home Assistant light controls and weather on the local network.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{cell::RefCell, net::Ipv4Addr};
@@ -6,18 +6,24 @@ use core::{cell::RefCell, net::Ipv4Addr};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{Stack, tcp::TcpSocket};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+};
 use embassy_time::{Duration, Ticker, Timer, with_timeout};
 use embedded_io_async::Read as _;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
+use crate::weather::{EntityState, Weather, parse_forecast};
 use crate::websocket;
 
 const PORT: u16 = 8123;
 const TOKEN: Option<&str> = option_env!("HOME_ASSISTANT_TOKEN");
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const SUBSCRIPTION: u32 = 1;
+const LIGHT_SUBSCRIPTION: u32 = 1;
+const WEATHER_STATE: u32 = 2;
+const WEATHER_FORECAST: u32 = 3;
+const FIRST_COMMAND: u32 = 4;
 
 pub(crate) const LIGHTS: [(&str, &str); 4] = [
     ("light.kitchen", "Kitchen"),
@@ -67,6 +73,21 @@ struct Command {
 static SNAPSHOT: critical_section::Mutex<RefCell<Snapshot>> =
     critical_section::Mutex::new(RefCell::new(Snapshot::new(Connection::Unconfigured)));
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, { LIGHTS.len() }> = Channel::new();
+static WEATHER: Signal<CriticalSectionRawMutex, Option<Weather>> = Signal::new();
+
+pub(crate) fn weather_entity() -> Option<&'static str> {
+    let entity = option_env!("HOME_ASSISTANT_WEATHER")
+        .unwrap_or("weather.forecast_home")
+        .trim();
+    entity
+        .strip_prefix("weather.")
+        .filter(|name| !name.is_empty())?;
+    Some(entity)
+}
+
+pub(crate) fn take_weather() -> Option<Option<Weather>> {
+    WEATHER.try_take()
+}
 
 pub(crate) fn snapshot() -> Snapshot {
     critical_section::with(|cs| *SNAPSHOT.borrow(cs).borrow())
@@ -86,6 +107,7 @@ pub(crate) fn request_toggle(index: usize) {
 
 fn reset(connection: Connection) {
     critical_section::with(|cs| *SNAPSHOT.borrow(cs).borrow_mut() = Snapshot::new(connection));
+    WEATHER.signal(None);
 }
 
 pub(crate) fn start(spawner: Spawner, stack: Stack<'static>) {
@@ -164,16 +186,17 @@ async fn session(
     send_json(
         socket,
         json!({
-            "id": SUBSCRIPTION,
+            "id": LIGHT_SUBSCRIPTION,
             "type": "subscribe_entities",
             "entity_ids": LIGHTS.map(|(id, _)| id),
         }),
     )
     .await?;
-    // The first event is a complete snapshot, even if none of these entities is available.
+    let mut weather = WeatherFeed::default();
+    // The first light event is a complete snapshot, even if no light is available.
     with_timeout(IO_TIMEOUT, async {
         loop {
-            if handle_message(read_message(socket, message).await?)? {
+            if handle_message(read_message(socket, message).await?, &mut weather)? {
                 return Ok(());
             }
         }
@@ -181,7 +204,29 @@ async fn session(
     .await
     .map_err(|_| "initial light states timed out")??;
 
-    let mut next_id = SUBSCRIPTION + 1;
+    if let Some(entity_id) = weather_entity() {
+        send_json(
+            socket,
+            json!({
+                "id": WEATHER_STATE,
+                "type": "subscribe_entities",
+                "entity_ids": [entity_id],
+            }),
+        )
+        .await?;
+        send_json(
+            socket,
+            json!({
+                "id": WEATHER_FORECAST,
+                "type": "weather/subscribe_forecast",
+                "entity_id": entity_id,
+                "forecast_type": "daily",
+            }),
+        )
+        .await?;
+    }
+
+    let mut next_id = FIRST_COMMAND;
     let mut ping = Ticker::every(Duration::from_secs(20));
     loop {
         let mut first = [0];
@@ -191,7 +236,7 @@ async fn session(
                 let message = with_timeout(IO_TIMEOUT, receive_text(socket, first[0], message))
                     .await
                     .map_err(|_| "message timed out")??;
-                handle_message(message)?;
+                handle_message(message, &mut weather)?;
                 continue;
             }
             Either3::First(_) => return Err("connection closed"),
@@ -210,7 +255,7 @@ async fn session(
             }
         };
         send_json(socket, command).await?;
-        next_id = next_id.wrapping_add(1).max(SUBSCRIPTION + 1);
+        next_id = next_id.wrapping_add(1).max(FIRST_COMMAND);
     }
 }
 
@@ -220,7 +265,7 @@ struct Message<'a> {
     kind: &'a str,
     id: Option<u32>,
     success: Option<bool>,
-    event: Option<EntityChanges>,
+    event: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -257,9 +302,43 @@ impl EntityChanges {
     }
 }
 
-fn handle_message(message: Message<'_>) -> Result<bool, &'static str> {
+#[derive(Default)]
+struct WeatherFeed {
+    entity: EntityState,
+    snapshot: Weather,
+}
+
+impl WeatherFeed {
+    fn handle(&mut self, message: Message<'_>, id: u32) {
+        if message.kind == "result" && message.success == Some(false) {
+            log::warn!("Home Assistant rejected weather subscription {id}");
+        } else if let Some(event) = message.event
+            && let Ok(event) = serde_json::from_str(event.get())
+        {
+            if id == WEATHER_STATE {
+                if let Some(entity_id) = weather_entity() {
+                    self.entity.apply(entity_id, &event);
+                    self.snapshot.current = self.entity.current();
+                    self.snapshot.temperature_unit = self.entity.unit("temperature_unit", "°");
+                    self.snapshot.precipitation_unit = self.entity.unit("precipitation_unit", "mm");
+                }
+            } else {
+                self.snapshot.days = parse_forecast(&event);
+            }
+        } else {
+            return;
+        }
+        WEATHER.signal(Some(self.snapshot.clone()));
+    }
+}
+
+fn handle_message(message: Message<'_>, weather: &mut WeatherFeed) -> Result<bool, &'static str> {
+    if let Some(id @ (WEATHER_STATE | WEATHER_FORECAST)) = message.id {
+        weather.handle(message, id);
+        return Ok(false);
+    }
     if message.kind == "result" && message.success == Some(false) {
-        if message.id == Some(SUBSCRIPTION) {
+        if message.id == Some(LIGHT_SUBSCRIPTION) {
             return Err("light subscription rejected");
         }
         if snapshot().connection != Connection::Connecting {
@@ -268,9 +347,14 @@ fn handle_message(message: Message<'_>) -> Result<bool, &'static str> {
             });
         }
     }
-    let Some(changes) = message.event.filter(|_| message.id == Some(SUBSCRIPTION)) else {
+    let Some(event) = message
+        .event
+        .filter(|_| message.id == Some(LIGHT_SUBSCRIPTION))
+    else {
         return Ok(false);
     };
+    let changes: EntityChanges =
+        serde_json::from_str(event.get()).map_err(|_| "invalid light event")?;
     let states = LIGHTS.map(|(id, _)| changes.state(id));
     critical_section::with(|cs| {
         let mut snapshot = SNAPSHOT.borrow(cs).borrow_mut();

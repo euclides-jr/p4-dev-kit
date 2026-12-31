@@ -1,0 +1,18 @@
+services:
+  camera-relay:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${CAMERA_RELAY_BIND:-127.0.0.1}:8101:8101"
+    environment:
+      CAMERA_RTSP_URL: "${CAMERA_RTSP_URL:-rtsp://192.168.178.65:554/stream1}"
+      CAMERA_H264_RTSP_URL: "${CAMERA_H264_RTSP_URL:-rtsp://192.168.178.65:554/stream2}"
+    secrets:
+      - camera-credentials
+      - camera-relay-token
+
+secrets:
+  camera-credentials:
+    file: ./camera-credentials
+  camera-relay-token:
+    file: ./camera-relay-token

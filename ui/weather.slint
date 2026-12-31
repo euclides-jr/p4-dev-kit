@@ -1,0 +1,158 @@
+export struct CurrentWeather {
+    condition: string,
+    label: string,
+    temperature: string,
+    details: string,
+}
+
+export struct ForecastDay {
+    weekday: string,
+    date: string,
+    condition: string,
+    label: string,
+    high: string,
+    low: string,
+    precipitation: string,
+}
+
+component WeatherIcon inherits Image {
+    in property <string> condition;
+    source: condition == "sunny" ? @image-url("icons/weather/sun.png") :
+        condition == "clear-night" ? @image-url("icons/weather/moon.png") :
+        condition == "partlycloudy" ? @image-url("icons/weather/partly-cloudy.png") :
+        condition == "rainy" || condition == "pouring" ? @image-url("icons/weather/rain.png") :
+        condition == "snowy" || condition == "snowy-rainy" || condition == "hail" ? @image-url("icons/weather/snow.png") :
+        condition == "lightning" || condition == "lightning-rainy" ? @image-url("icons/weather/storm.png") :
+        condition == "fog" ? @image-url("icons/weather/fog.png") : @image-url("icons/weather/cloud.png");
+    colorize: condition == "sunny" || condition == "lightning" || condition == "lightning-rainy" ? #f2c46d :
+        condition == "rainy" || condition == "pouring" ? #87c3fa : #cbd9ea;
+}
+
+component ForecastTile inherits Rectangle {
+    in property <ForecastDay> day;
+    border-radius: 16px;
+    background: #202c3c;
+
+    Text {
+        y: 20px; width: parent.width;
+        text: root.day.weekday; font-size: 26px; font-weight: 700;
+        color: #edf5ff; horizontal-alignment: center;
+    }
+    Text {
+        y: 58px; width: parent.width;
+        text: root.day.date; font-size: 20px;
+        color: #9eb0c6; horizontal-alignment: center;
+    }
+    WeatherIcon {
+        x: (parent.width - self.width) / 2; y: 100px;
+        width: 76px; height: 76px;
+        condition: root.day.condition;
+    }
+    Text {
+        x: 6px; y: 183px; width: parent.width - 12px; height: 84px;
+        text: root.day.label; font-size: 20px; wrap: word-wrap; overflow: elide;
+        color: #cbd9ea; horizontal-alignment: center; vertical-alignment: center;
+    }
+    Text {
+        y: 276px; width: parent.width;
+        text: root.day.high; font-size: 30px; font-weight: 700;
+        color: #edf5ff; horizontal-alignment: center;
+    }
+    Text {
+        y: 321px; width: parent.width;
+        text: root.day.low; font-size: 25px;
+        color: #9eb0c6; horizontal-alignment: center;
+    }
+    Text {
+        y: 380px; width: parent.width;
+        text: root.day.precipitation; font-size: 20px;
+        color: #87c3fa; horizontal-alignment: center;
+    }
+}
+
+export component WeatherPanel inherits Rectangle {
+    in property <string> status;
+    in property <CurrentWeather> current;
+    in property <bool> has-current;
+    in property <[ForecastDay]> days;
+
+    border-radius: 24px;
+    background: #172231;
+    border-width: 2px;
+    border-color: #27364a;
+
+    Text {
+        x: 28px; y: 26px;
+        text: "Weather"; font-size: 36px; font-weight: 700; color: #edf5ff;
+    }
+    Text {
+        x: 28px; y: 96px;
+        text: root.status; font-size: 25px; color: #9eb0c6;
+    }
+
+    now := Rectangle {
+        visible: root.status == "";
+        x: 28px; y: 96px; width: 268px; height: parent.height - self.y - 28px;
+        background: #202c3c;
+        border-radius: 20px;
+
+        Text {
+            x: 22px; y: 20px;
+            text: "Now"; font-size: 30px; font-weight: 600; color: #edf5ff;
+        }
+        Text {
+            visible: !root.has-current;
+            x: 22px; y: 86px; width: parent.width - 44px;
+            text: "Current conditions unavailable"; font-size: 25px;
+            wrap: word-wrap; color: #9eb0c6;
+        }
+        Rectangle {
+            visible: root.has-current;
+            x: 22px; y: 0px; width: parent.width - 44px; height: parent.height;
+
+            WeatherIcon {
+                x: (parent.width - self.width) / 2; y: 72px;
+                width: 112px; height: 112px;
+                condition: root.current.condition;
+            }
+            Text {
+                y: 192px; width: parent.width;
+                text: root.current.temperature; font-size: 36px;
+                horizontal-alignment: center;
+                font-weight: 700; color: #edf5ff;
+            }
+            Text {
+                y: 250px; width: parent.width; height: 78px;
+                text: root.current.label; font-size: 26px; wrap: word-wrap;
+                color: #cbd9ea; horizontal-alignment: center;
+            }
+            Text {
+                y: 354px; width: parent.width;
+                text: root.current.details; font-size: 25px; color: #9eb0c6;
+            }
+        }
+    }
+
+    Rectangle {
+        visible: root.status == "";
+        x: now.x + now.width + 24px; y: now.y;
+        width: parent.width - self.x - 28px; height: now.height;
+        private property <int> columns: Math.max(root.days.length, 1);
+
+        Text {
+            x: 0px; y: 0px;
+            text: "Next days"; font-size: 30px; font-weight: 600; color: #edf5ff;
+        }
+        Text {
+            visible: root.days.length == 0;
+            x: 0px; y: 54px;
+            text: "Daily forecast unavailable"; font-size: 25px; color: #9eb0c6;
+        }
+        for day[index] in root.days: ForecastTile {
+            x: index * (self.width + 8px); y: 54px;
+            width: min(188px, (parent.width - (parent.columns - 1) * 8px) / parent.columns);
+            height: parent.height - self.y;
+            day: day;
+        }
+    }
+}

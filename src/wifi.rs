@@ -653,8 +653,9 @@ pub async fn run(
     let mut mac = hosted.restart(rx, &mut reset, password).await;
 
     static CHANNEL: StaticCell<channel::State<MTU, 32, 8>> = StaticCell::new();
-    // DHCP, DNS, NTP, remote log, Sendspin, Music Assistant, Home Assistant, and intercom signaling and audio.
-    static RESOURCES: StaticCell<StackResources<14>> = StaticCell::new();
+    // DHCP, DNS, NTP, remote log, Sendspin, Music Assistant, Home Assistant,
+    // camera, and intercom signaling and audio.
+    static RESOURCES: StaticCell<StackResources<15>> = StaticCell::new();
     let (mut transport, device) = channel::new(
         CHANNEL.init_with(channel::State::new),
         HardwareAddress::Ethernet(mac),
@@ -672,6 +673,7 @@ pub async fn run(
     crate::sendspin::start(spawner, stack);
     crate::music_library::start(spawner, stack);
     crate::home_assistant::start(spawner, stack);
+    crate::camera::start(spawner, stack);
     // Intercom satellite audio, relayed by the NanoPi's PCM bridge.
     crate::intercom::start(spawner, stack);
     crate::intercom_audio::start(spawner, stack);

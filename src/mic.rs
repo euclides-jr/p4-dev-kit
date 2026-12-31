@@ -15,11 +15,13 @@ use embassy_net::{
     Stack,
     udp::{PacketMetadata, UdpSocket},
 };
+use esp_firmware_common::intercom_hello::{self, BoardHello};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_audio_common::mic_packet::{self, Layout, PACKET_BYTES, Packetizer};
 use esp_hal::{Blocking, i2s::master::I2sRx};
 
 const DEFAULT_PORT: u16 = 5515;
+const DEFAULT_SPEAKER_PORT: u16 = 5516;
 /// One I²S frame from the ES8311: two 16-bit slots.
 const FRAME_BYTES: usize = 4;
 /// 5 ms of frames per DMA descriptor.
@@ -82,8 +84,9 @@ async fn stream(
     port: u16,
 ) {
     let mut buffer = esp_hal::dma_rx_stream_buffer!(DMA_BYTES, CHUNK_BYTES);
-    let mut rx_meta = [PacketMetadata::EMPTY; 1];
-    let mut rx_bytes = [0; 16];
+    // Room for the Intercom bridge's discovery replies.
+    let mut rx_meta = [PacketMetadata::EMPTY; intercom_hello::RX_PACKETS];
+    let mut rx_bytes = [0; intercom_hello::RX_BYTES];
     let mut tx_meta = [PacketMetadata::EMPTY; SOCKET_PACKETS];
     let Some(mut tx_bytes) = crate::board::allocate_buffer(
         SOCKET_PACKETS * PACKET_BYTES,
@@ -105,6 +108,15 @@ async fn stream(
     // The ES8311 has one ADC; it appears in both slots. Send the left one.
     let mut packetizer = Packetizer::new(Layout::Left, SAMPLE_RATE);
     stack.wait_config_up().await;
+    let speaker_port = option_env!("SPEAKER_STREAM_PORT")
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(DEFAULT_SPEAKER_PORT);
+    let mut hello = BoardHello::new(
+        option_env!("SENDSPIN_IDENTITY_KEY"),
+        "p4-dev-kit",
+        speaker_port,
+        (address, port),
+    );
     log::info!("Microphone streaming to {address}:{port}: mono, {SAMPLE_RATE} Hz, PCM16");
     let heartbeat = &crate::watchdog::MIC;
     let mut reported_progress = false;
@@ -166,6 +178,9 @@ async fn stream(
                     };
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            if let Some(hello) = &mut hello {
+                hello.service(&socket).await;
             }
             Timer::after(POLL).await;
         }

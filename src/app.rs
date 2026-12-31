@@ -31,7 +31,16 @@ impl App {
     }
 
     pub fn draw(&mut self, framebuffer: &mut [u8]) -> bool {
-        self.display.draw(framebuffer)
+        if self.ui.take_camera_redraw() {
+            self.display.request_redraw();
+        }
+        self.display
+            .draw(framebuffer, |pixels| self.ui.draw_camera(pixels))
+    }
+
+    /// True while the Camera tab shows live video.
+    pub fn camera_streaming(&self) -> bool {
+        self.ui.camera_streaming()
     }
 
     pub fn presented(&mut self) {

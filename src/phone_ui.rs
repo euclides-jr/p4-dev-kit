@@ -159,7 +159,7 @@ impl Phone {
                     .iter()
                     .filter(|device| device.id != LOCAL_ID)
                     .map(|device| IntercomPeer {
-                        name: device.id.as_str().into(),
+                        name: device.label().into(),
                         status: if !device.online {
                             "Offline"
                         } else if device.available() {
@@ -173,7 +173,7 @@ impl Phone {
             );
             call = directory
                 .local_call()
-                .map(|call| (call, directory.call_progress(call)));
+                .map(|call| (directory, call, directory.call_progress(call)));
         }
         screen.set_intercom_status(self.status(peers.is_empty()).into());
         screen.set_intercom_peers(peers.as_slice().into());
@@ -181,12 +181,12 @@ impl Phone {
         screen.set_intercom_can_hang_up(
             call.is_some() && self.network_error.is_none() && self.waiting.is_none(),
         );
-        if let Some((call, progress)) = call {
+        if let Some((directory, call, progress)) = call {
             let other: Vec<_> = call
                 .ids
                 .iter()
                 .filter(|id| *id != LOCAL_ID)
-                .map(|id| id.as_str())
+                .map(|id| directory.device_label(id))
                 .collect();
             screen.set_intercom_call_name(if other.is_empty() {
                 "Intercom operator".into()

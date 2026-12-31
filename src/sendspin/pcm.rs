@@ -47,7 +47,7 @@ pub fn init(memory: &'static mut [u8], crypto: &'static mut [u8]) {
         playback: Playback::new(bytes),
         clock: None,
         gain: 2048,
-        volume: Volume::default(),
+        volume: Volume::new(2048),
         generation: 0,
     };
     critical_section::with(|cs| {

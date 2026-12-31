@@ -51,6 +51,9 @@ const RX_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// EventStaDisconnected. Past this much RX silence the link is declared dead
 /// and the C6 is reset.
 const RX_DEAD_AFTER: Duration = Duration::from_secs(30);
+/// Joining can also fail over and over (WPA handshake timeouts) until the C6 is
+/// reset. A slow but successful join was seen to take 27 s.
+const JOIN_DEAD_AFTER: Duration = Duration::from_secs(60);
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// Current DHCP address and gateway (big-endian octets), or 0 without a lease.
@@ -79,7 +82,8 @@ enum Error {
     Frame,
     Rpc(RpcId, i32),
     Credentials,
-    /// Associated, but nothing received, even in reply to gateway ARP probes.
+    /// Associated, but nothing received, even in reply to gateway ARP probes;
+    /// or unable to join for too long.
     LinkDead,
 }
 
@@ -416,6 +420,7 @@ impl Hosted {
         let mut reconnect = embassy_time::Instant::now();
         // Data-path liveness: the last station-interface frame from the C6.
         let mut last_rx = Instant::now();
+        let mut last_associated = Instant::now();
         let mut next_probe = Instant::now();
         // Transport health, logged on serial so it survives a dead network.
         let (mut loops, mut rx_frames, mut tx_frames) = (0u32, 0u32, 0u32);
@@ -431,8 +436,17 @@ impl Hosted {
                 report_at += Duration::from_secs(10);
             }
             let now = Instant::now();
-            if !self.associated {
+            if self.associated {
+                last_associated = now;
+            } else {
                 last_rx = now;
+            }
+            if now - last_associated >= JOIN_DEAD_AFTER {
+                log::warn!(
+                    "Wi-Fi not joined for {} s; resetting C6",
+                    (now - last_associated).as_secs()
+                );
+                return Err(Error::LinkDead);
             } else if now - last_rx >= RX_DEAD_AFTER {
                 log::warn!(
                     "Wi-Fi link dead: associated but nothing received for {} s; resetting C6",

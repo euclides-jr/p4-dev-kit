@@ -1,5 +1,6 @@
 //! The timers of this satellite in the NanoPi's satellite-agent, over its WebSocket
-//! `/ws/timers/<id>`: it sends all of them after every change, and takes what is touched here.
+//! `/ws/timers/<id>`: it sends all of them after every change, and takes what is touched here. It also
+//! says when to light up the display: at the wake word and at the reply.
 
 use alloc::vec::Vec;
 use core::{cell::RefCell, fmt::Write as _, net::Ipv4Addr};
@@ -124,6 +125,9 @@ struct State {
     timers: Vec<Entry>,
     ringing: bool,
     finished: u32,
+    /// Someone is talking to the agent through this panel, or it answered.
+    #[serde(default)]
+    wake: bool,
 }
 
 #[derive(Deserialize)]
@@ -137,11 +141,15 @@ struct Entry {
 fn receive(message: &[u8]) -> Result<(), &'static str> {
     let state: State = serde_json::from_slice(message).map_err(|_| "invalid timer state")?;
     let now = Instant::now().as_millis();
-    log::info!(
-        "Timers: {} set, ringing={}",
-        state.timers.len(),
-        state.ringing
-    );
+    if state.wake {
+        crate::gt911::wake();
+    } else {
+        log::info!(
+            "Timers: {} set, ringing={}",
+            state.timers.len(),
+            state.ringing
+        );
+    }
     with_timers(|timers| {
         timers.receive(
             state.timers.iter().map(|entry| Timer {

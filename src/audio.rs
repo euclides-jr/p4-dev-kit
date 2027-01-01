@@ -12,6 +12,9 @@ use esp_hal::{
 /// ES8311 register 0x16 ADC scale: +6 dB per step.
 const MIC_ADC_SCALE: u8 = 6;
 const CODEC_ADDRESS: u8 = 0x18;
+/// ES8311 register 0x44: bits 6:4 = 5 send the ADC in the left slot and the
+/// DAC's right input in the right one; bit 3 filters noise on the I2C pins.
+const ADC_LEFT_DAC_RIGHT: u8 = 0x58;
 use crate::sendspin::SAMPLE_RATE;
 const MCLK_HZ: u32 = SAMPLE_RATE * 256;
 
@@ -73,6 +76,11 @@ impl Audio {
         // would leave too little headroom for speaker echo during calls,
         // which the bridge's echo canceller cannot remove once clipped.
         bus.write(CODEC_ADDRESS, &[0x16, MIC_ADC_SCALE])
+            .map_err(Error::I2c)?;
+        // The speaker reference for the bridge's echo canceller, sampled with
+        // the microphone. Both output slots carry the same mono mix, so the
+        // right one is what the speaker plays.
+        bus.write(CODEC_ADDRESS, &[0x44, ADC_LEFT_DAC_RIGHT])
             .map_err(Error::I2c)?;
         // ES8311 DAC volume is -95.5 + register * 0.5 dB. Keep unity
         // gain here; Sendspin applies volume and mute to PCM samples.

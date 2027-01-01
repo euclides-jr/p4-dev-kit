@@ -1,5 +1,6 @@
-//! Streams the ES8311 microphone as PCM16 over UDP to a fixed receiver (the
-//! Intercom PCM bridge). The wire format is `esp_audio_common::mic_packet`.
+//! Streams the ES8311 microphone (left) and the speaker reference for echo
+//! cancellation (right) as PCM16 over UDP to a fixed receiver (the Intercom
+//! PCM bridge). The wire format is `esp_audio_common::mic_packet`.
 //!
 //! I²S RX is clocked by TX (signal loopback), so capture only advances while
 //! the playback task runs; with the intercom configured it always does.
@@ -22,7 +23,7 @@ use esp_hal::{Blocking, i2s::master::I2sRx};
 
 const DEFAULT_PORT: u16 = 5515;
 const DEFAULT_SPEAKER_PORT: u16 = 5516;
-/// One I²S frame from the ES8311: two 16-bit slots.
+/// One I²S frame from the ES8311: two 16-bit slots, microphone and reference.
 const FRAME_BYTES: usize = 4;
 /// 5 ms of frames per DMA descriptor.
 const CHUNK_BYTES: usize = SAMPLE_RATE as usize / 200 * FRAME_BYTES;
@@ -32,11 +33,12 @@ const POLL: Duration = Duration::from_millis(4);
 /// No new samples for this long means the DMA ring overran or TX (and with
 /// it the RX clocks) restarted; either way the transfer is restarted.
 const STALL: Duration = Duration::from_millis(100);
-/// Datagrams buffered in smoltcp: 160 ms of mono audio, enough to ride out
-/// typical Wi-Fi transmit stalls.
-const SOCKET_PACKETS: usize = 16;
-/// Past this a packet is dropped rather than letting the DMA ring fill.
-const SEND_TIMEOUT: Duration = Duration::from_millis(30);
+/// Datagrams buffered in smoltcp: 320 ms of stereo audio, enough to ride out
+/// Wi-Fi transmit stalls of about 200 ms.
+const SOCKET_PACKETS: usize = 64;
+/// Do not wait for room in a full queue: packets are 5 ms apart, so waiting
+/// would let the DMA ring overrun. The packet is dropped instead.
+const SEND_TIMEOUT: Duration = Duration::from_ticks(0);
 
 static RX: Mutex<RefCell<Option<I2sRx<'static, Blocking>>>> = Mutex::new(RefCell::new(None));
 static SENT: AtomicU32 = AtomicU32::new(0);
@@ -105,8 +107,8 @@ async fn stream(
     if socket.bind(0).is_err() {
         return;
     }
-    // The ES8311 has one ADC; it appears in both slots. Send the left one.
-    let mut packetizer = Packetizer::new(Layout::Left, SAMPLE_RATE);
+    // `audio` has the codec put the DAC input in the right slot.
+    let mut packetizer = Packetizer::new(Layout::Stereo, SAMPLE_RATE);
     stack.wait_config_up().await;
     let speaker_port = option_env!("SPEAKER_STREAM_PORT")
         .and_then(|port| port.parse().ok())
@@ -117,7 +119,7 @@ async fn stream(
         speaker_port,
         (address, port),
     );
-    log::info!("Microphone streaming to {address}:{port}: mono, {SAMPLE_RATE} Hz, PCM16");
+    log::info!("Microphone streaming to {address}:{port}: mic + speaker reference, {SAMPLE_RATE} Hz, PCM16");
     let heartbeat = &crate::watchdog::MIC;
     let mut reported_progress = false;
     loop {

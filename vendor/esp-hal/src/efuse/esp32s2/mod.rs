@@ -282,14 +282,6 @@ const RTC_CALIB_MAP: [RtcCalibEntry; 33] = [
     },
 ];
 
-fn signed_bit_to_int(number: u32, len: u32) -> i32 {
-    if number >> (len - 1) != 0 {
-        -((number ^ (1 << (len - 1))) as i32)
-    } else {
-        number as i32
-    }
-}
-
 fn rtc_calib_tag(version: u8, unit: u8, atten: Attenuation, param: RtcCalibParam) -> Option<u8> {
     let atten = atten as u8;
     let offset = match (version, param) {
@@ -300,6 +292,17 @@ fn rtc_calib_tag(version: u8, unit: u8, atten: Attenuation, param: RtcCalibParam
         _ => return None,
     };
     Some(offset + unit * 4 + atten)
+}
+
+// Reads the RTC bandgap trim from eFuse block 2.
+//
+// See `efuse_ll_get_ocode` in
+// <https://github.com/espressif/esp-idf/blob/v6.1/components/hal/esp32s2/include/hal/efuse_ll.h>
+pub(crate) fn ocode() -> u8 {
+    const OCODE1: crate::efuse::EfuseField = crate::efuse::EfuseField::new(2, 4, 128, 4);
+    const OCODE2: crate::efuse::EfuseField = crate::efuse::EfuseField::new(2, 4, 144, 3);
+
+    (super::read_field_le::<u8>(OCODE2) << 4) + super::read_field_le::<u8>(OCODE1)
 }
 
 fn rtc_calib_parsed(tag: u8, skip_efuse: bool) -> i32 {
@@ -317,7 +320,7 @@ fn rtc_calib_parsed(tag: u8, skip_efuse: bool) -> i32 {
             entry.length as u32,
         );
         let bits = super::read_field_le::<u32>(field);
-        signed_bit_to_int(bits, entry.length as u32) * i32::from(entry.multiplier)
+        super::sign_magnitude(bits, entry.length as u32 - 1) * i32::from(entry.multiplier)
     };
     raw + i32::from(entry.base) + rtc_calib_parsed(entry.depends, skip_efuse)
 }
@@ -342,6 +345,21 @@ pub(crate) fn rtc_calib_reading_inner(
         .unwrap_or(0)
 }
 
+/// Returns the factory temperature offset to subtract, in tenths of a degree Celsius.
+///
+/// Returns `None` if the eFuse block does not contain calibration data.
+///
+/// See <https://github.com/espressif/esp-idf/blob/d445e947156f276dfe0db5804e4edf6ae90fe6fb/components/esp_hal_ana_conv/esp32s2/include/hal/temperature_sensor_ll.h#L155-L164>.
+#[instability::unstable]
+pub fn temperature_sensor_calibration() -> Option<i16> {
+    if super::read_field_le::<u8>(BLK_VERSION_MAJOR) == 0 {
+        return None;
+    }
+
+    let value = super::read_field_le::<u16>(TEMP_CALIB);
+    Some(super::sign_magnitude(u32::from(value), 8) as i16)
+}
+
 /// Returns the version of RTC calibration block.
 ///
 /// See <https://github.com/espressif/esp-idf/blob/027613140/components/efuse/esp32s2/esp_efuse_rtc_table.c#L92>
@@ -361,13 +379,13 @@ pub fn rtc_calib_init_code(unit: AdcCalibUnit, atten: Attenuation) -> Option<u16
 
 /// Returns the ADC reference point voltage for specified attenuation in millivolts.
 #[instability::unstable]
-pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> u16 {
-    match atten {
+pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16> {
+    Some(match atten {
         Attenuation::_0dB => 600,
         Attenuation::_2p5dB => 800,
         Attenuation::_6dB => 1000,
         Attenuation::_11dB => 2000,
-    }
+    })
 }
 
 /// Returns the ADC reference point digital code for specified attenuation.

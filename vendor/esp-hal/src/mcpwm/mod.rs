@@ -84,13 +84,14 @@
 //! # {after_snippet}
 //! ```
 
+use core::mem::DropGuard;
+
 use operator::Operator;
 use timer::Timer;
 
 use crate::{
     gpio::OutputSignal,
     pac,
-    private::DropGuard,
     soc::clocks::{self, ClockTree},
     system::{Peripheral, PeripheralGuard},
     time::Rate,
@@ -151,9 +152,19 @@ impl<'d, PWM: PwmPeripheral + 'd> McPwm<'d, PWM> {
         let register_block = unsafe { &*PWM::block() };
 
         // set prescaler
-        register_block
-            .clk_cfg()
-            .write(|w| unsafe { w.clk_prescale().bits(peripheral_clock.prescaler) });
+        // TODO: configure dividers through clock tree
+        cfg_select! {
+            soc_has_pcr => {
+                crate::peripherals::PCR::regs()
+                    .pwm_clk_conf()
+                    .modify(|_, w| unsafe { w.pwm_div_num().bits(peripheral_clock.prescaler) });
+            }
+            _ => {
+                register_block
+                    .clk_cfg()
+                    .write(|w| unsafe { w.clk_prescale().bits(peripheral_clock.prescaler) });
+            }
+        }
 
         // enable clock
         register_block.clk().write(|w| w.en().set_bit());

@@ -25,6 +25,11 @@ impl UartInstance {
             .modify(|_, w| w.sclk_en().bit(en));
     }
 
+    #[cfg(sleep_driver_supported)]
+    pub(crate) fn uart0_function_clock_enabled() -> bool {
+        PCR::regs().uart(0).clk_conf().read().sclk_en().bit()
+    }
+
     pub(crate) fn configure_function_clock_impl(
         self,
         _clocks: &mut ClockTree,
@@ -36,6 +41,11 @@ impl UartInstance {
                 UartFunctionClockSclk::Xtal => 0,
                 UartFunctionClockSclk::RcFast => 1,
                 UartFunctionClockSclk::PllF80m => 2,
+            },
+            esp32h4 => match new_config.sclk() {
+                UartFunctionClockSclk::Xtal => 0,
+                UartFunctionClockSclk::RcFast => 1,
+                UartFunctionClockSclk::PllF48m => 2,
             },
             any(esp32c6, esp32h2) => match new_config.sclk() {
                 #[cfg(esp32c6)]

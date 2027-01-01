@@ -119,6 +119,51 @@
 //! }
 //! # }
 //! ```
+//!
+//! ### I2S Write
+//!
+//! ```rust, no_run
+//! # {before_snippet}
+//! # use esp_hal::time::Rate;
+//! # use esp_hal::i2s::master::{I2s, Channels, DataFormat, TdmConfig};
+//! # use esp_hal::dma_tx_stream_buffer;
+//! let tx_buffer = dma_tx_stream_buffer!(4 * 4092, 1024);
+//! let samples: &[u8] = &[0; 32000]; // Make sure you're handling a slice with actual data
+//!
+//! let i2s = I2s::new(
+//!     peripherals.I2S0,
+//!     peripherals.__dma_channel__,
+//!     TdmConfig::new_tdm_philips()
+//!         .with_sample_rate(Rate::from_hz(44100))
+//!         .with_data_format(DataFormat::Data16Channel16)
+//!         .with_channels(Channels::STEREO),
+//! )?;
+//! # {mclk}
+//!
+//! let i2s_tx = i2s
+//!     .i2s_tx
+//!     .with_bclk(peripherals.GPIO2)
+//!     .with_ws(peripherals.GPIO4)
+//!     .with_dout(peripherals.GPIO5)
+//!     .build();
+//!
+//! let mut transfer = i2s_tx.write(tx_buffer)?;
+//!
+//! let mut written = 0;
+//! let samples_len = samples.iter().len();
+//! while written < samples_len {
+//!     if transfer.available_bytes() > 0 {
+//!         let out_written = transfer.push(&samples[written..]);
+//!         written += out_written;
+//!     }
+//! }
+//!
+//! // Wait for DMA to completely transfer the bytes written above
+//! let (result, _i2s_tx, _tx_buffer) = transfer.wait();
+//! result?;
+//!
+//! # {after_snippet}
+//! ```
 #![cfg_attr(
     any(i2s_supports_pdm_tx, i2s_supports_pdm_rx),
     doc = r"## PDM mode
@@ -166,6 +211,15 @@ pub use super::pdm::{
     PdmSlotMode,
     PdmTxConfig,
 };
+/// Clock source for the I2S TX/RX module clocks (after the source mux and MCLK divider).
+#[cfg(not(i2s_version = "1"))]
+pub use crate::clock::ll::I2sClkSclk as I2sClockSource;
+/// Selects whether the MCLK pad outputs the TX or RX module clock.
+#[cfg(not(i2s_version = "1"))]
+pub use crate::clock::ll::I2sMclkOutConfig as MclkOut;
+/// Clock source for the I2S module clock (after the source mux and MCLK divider).
+#[cfg(i2s_version = "1")]
+pub use crate::clock::ll::I2sMclkSclk as I2sClockSource;
 use crate::{
     Async,
     Blocking,
@@ -176,6 +230,7 @@ use crate::{
         ChannelRx,
         ChannelTx,
         DmaChannel,
+        DmaConfigError,
         DmaEligiblePeripheral,
         DmaError,
         DmaRxBuffer,
@@ -197,6 +252,31 @@ use crate::{
     system::PeripheralGuard,
     time::Rate,
 };
+
+/// Returns the frequency of a module clock source, in Hz.
+///
+/// The transmitter and the receiver select their source from the same set of clocks, so one
+/// lookup describes both directions.
+pub(crate) fn source_frequency(source: I2sClockSource) -> u32 {
+    cfg_select! {
+        i2s_version = "1" => crate::clock::ll::I2sInstance::mclk_source_frequency(source),
+        _ => crate::clock::ll::I2sInstance::tx_clk_source_frequency(source),
+    }
+}
+
+/// Returns the largest A coefficient the module-clock divider can hold.
+pub(crate) fn mclk_max_denominator() -> u32 {
+    cfg_select! {
+        i2s_version = "1" => {
+            let (_, max) = property!("clock_tree.i2s.mclk.div_a");
+            max
+        }
+        _ => {
+            let (_, max) = property!("clock_tree.i2s.tx_clk.div_a");
+            max
+        }
+    }
+}
 
 #[derive(Debug, EnumSetType)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -241,6 +321,8 @@ with_i2s_dma_engine! {
 
         // Proxy type so that the type-erased DMA channel can be named in the driver, regardless of the DMA engine.
         type I2sMasterErased<'d> = crate::dma::$any_channel<'d>;
+
+        crate::dma::driver_dma_config!($engine);
     };
 }
 
@@ -264,10 +346,6 @@ impl<'d> I2s<'d, crate::Blocking> {
         Self::new_internal(i2s, channel.into(), Config::Pdm(config))
     }
 }
-
-pub(crate) const I2S_LL_MCLK_DIVIDER_BIT_WIDTH: usize = property!("i2s.mclk_divider_bit_width");
-
-pub(crate) const I2S_LL_MCLK_DIVIDER_MAX: usize = (1 << I2S_LL_MCLK_DIVIDER_BIT_WIDTH) - 1;
 
 /// A structure representing a DMA transfer.
 ///
@@ -424,7 +502,9 @@ where
 {
     /// Returns whether [`Self::wait`] will not block.
     pub fn is_done(&self) -> bool {
-        self.completed || self.i2s_rx.i2s.info().is_rx_done()
+        self.completed
+            || self.i2s_rx.i2s.info().is_rx_done()
+            || self.i2s_rx.rx_channel.has_eof_on_last_descriptor()
     }
 
     /// Waits for the transfer to finish and returns the peripheral and buffer.
@@ -469,10 +549,8 @@ where
     /// Waits for the transfer to finish and returns the peripheral and buffer.
     pub async fn wait_async(mut self) -> (Result<(), DmaError>, I2sRx<'d, Async>, Buf::Final) {
         if !self.completed {
-            // we treat DescriptorEmpty as rx transfer is done
-            if let Err(err) = DmaRxFuture::new_with_config(
+            if let Err(err) = DmaRxFuture::new_until_end_of_chain(
                 &mut self.i2s_rx.rx_channel,
-                enum_set!(DmaRxInterrupt::DescriptorEmpty),
                 enum_set!(DmaRxInterrupt::ErrorEof | DmaRxInterrupt::DescriptorError),
             )
             .await
@@ -498,10 +576,8 @@ where
     /// Waits for the transfer to finish and returns the peripheral and buffer.
     pub async fn wait_for_done_async(&mut self) -> Result<(), DmaError> {
         if !self.completed {
-            // we treat DescriptorEmpty as rx transfer is done
-            DmaRxFuture::new_with_config(
+            DmaRxFuture::new_until_end_of_chain(
                 &mut self.i2s_rx.rx_channel,
-                enum_set!(DmaRxInterrupt::DescriptorEmpty),
                 enum_set!(DmaRxInterrupt::ErrorEof | DmaRxInterrupt::DescriptorError),
             )
             .await?;
@@ -572,56 +648,165 @@ impl From<DmaError> for Error {
     }
 }
 
-/// Supported data formats
+/// Supported I2S data formats.
+///
+/// Each format defines two dimensions:
+///
+/// - **`Data{X}` (on-wire slot width)**: The number of bit-clock (BCLK) cycles allocated to each
+///   channel slot on the physical line ([`Self::data_bits`]). This determines the BCLK frequency
+///   (`BCLK = sample_rate * channels * data_bits`) and the time duration of each channel slot.
+/// - **`Channel{Y}` (in-memory sample width)**: The number of active audio data bits per sample
+///   transferred to or from memory via DMA ([`Self::channel_bits`]).
+///
+/// ### In-Memory Representation
+///
+/// In the DMA memory buffer, samples are stored with a size corresponding to `Channel{Y}`:
+/// - 32-bit (`Channel32`): 4 bytes per sample (e.g. `i32` / `u32`).
+/// - 24-bit (`Channel24`): 3 bytes per sample (packed 24-bit PCM).
+/// - 16-bit (`Channel16`): 2 bytes per sample (e.g. `i16` / `u16`).
+/// - 8-bit (`Channel8`): 1 byte per sample (e.g. `i8` / `u8`).
+///
+/// ### On-Wire Representation and Padding
+///
+/// On the physical I2S lines, each channel occupies `Data{X}` clock cycles:
+/// - When `X == Y` (e.g. [`Data16Channel16`], [`Data32Channel32`]), the entire slot carries sample
+///   data with no padding.
+/// - When `X > Y` (e.g. [`Data32Channel16`]), the `Y`-bit sample occupies `Y` bits of the `X`-bit
+///   slot on the wire, and the remaining `X - Y` bits are padded or discarded according to
+///   [`Alignment`]:
+///   - [`Alignment::Left`] (default):
+///     - **TX**: The `Y` sample bits are transmitted first (MSB-aligned within the slot), followed
+///       by `X - Y` zero bits.
+///     - **RX**: The first `Y` bits from the wire are captured into memory; trailing bits in the
+///       slot are discarded.
+///   - [`Alignment::Right`]:
+///     - **TX**: `X - Y` zero bits are transmitted first, followed by the `Y` sample bits
+///       (LSB-aligned within the slot).
+///     - **RX**: The leading `X - Y` bits are discarded; the last `Y` bits of the slot are captured
+///       into memory.
+///
+/// Note: In this driver's naming scheme, `Data{X}` refers to the on-wire slot width, and
+/// `Channel{Y}` refers to the in-memory sample data width. (This differs from some datasheets where
+/// the on-wire slot is called "slot width" or "channel width", and the sample size is called "data
+/// width".)
+///
+/// [`Data16Channel16`]: DataFormat::Data16Channel16
+/// [`Data32Channel16`]: DataFormat::Data32Channel16
+/// [`Data32Channel32`]: DataFormat::Data32Channel32
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(not(i2s_version = "1"))]
 pub enum DataFormat {
-    /// 32-bit data width and 32-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 32-bit in-memory sample width (4 bytes per
+    /// sample).
     Data32Channel32,
-    /// 32-bit data width and 24-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 24-bit in-memory sample width (3 bytes packed
+    /// per sample).
+    ///
+    /// In TX, 24-bit samples from memory are padded to 32 bits on the wire according to
+    /// [`Alignment`]. In RX, 24 bits are extracted from each 32-bit slot on the wire into
+    /// memory.
     Data32Channel24,
-    /// 32-bit data width and 16-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 16-bit in-memory sample width (2 bytes per
+    /// sample).
+    ///
+    /// In TX, 16-bit samples from memory are padded to 32 bits on the wire according to
+    /// [`Alignment`]. In RX, 16 bits are extracted from each 32-bit slot on the wire into
+    /// memory.
     Data32Channel16,
-    /// 32-bit data width and 8-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 8-bit in-memory sample width (1 byte per
+    /// sample).
+    ///
+    /// In TX, 8-bit samples from memory are padded to 32 bits on the wire according to
+    /// [`Alignment`]. In RX, 8 bits are extracted from each 32-bit slot on the wire into
+    /// memory.
     Data32Channel8,
-    /// 16-bit data width and 16-bit channel width.
+    /// 16-bit on-wire slot width (16 BCLK cycles) and 16-bit in-memory sample width (2 bytes per
+    /// sample).
     Data16Channel16,
-    /// 16-bit data width and 8-bit channel width.
+    /// 16-bit on-wire slot width (16 BCLK cycles) and 8-bit in-memory sample width (1 byte per
+    /// sample).
+    ///
+    /// In TX, 8-bit samples from memory are padded to 16 bits on the wire according to
+    /// [`Alignment`]. In RX, 8 bits are extracted from each 16-bit slot on the wire into
+    /// memory.
     Data16Channel8,
-    /// 8-bit data width and 8-bit channel width.
+    /// 8-bit on-wire slot width (8 BCLK cycles) and 8-bit in-memory sample width (1 byte per
+    /// sample).
     Data8Channel8,
 }
 
-/// Supported data formats
+/// Supported I2S data formats.
+///
+/// Each format defines the on-wire slot width (`Data{X}`) and the in-memory sample width
+/// (`Channel{Y}`). On the ESP32-S2, each slot on the wire matches the sample data width in memory
+/// (`X == Y`).
+///
+/// - **`Data{X}` (on-wire slot width)**: The number of bit-clock (BCLK) cycles allocated to each
+///   channel slot on the physical line ([`Self::data_bits`]).
+/// - **`Channel{Y}` (in-memory sample width)**: The number of audio data bits per sample
+///   transferred to or from memory via DMA ([`Self::channel_bits`]).
+///
+/// In the DMA memory buffer, samples occupy:
+/// - 32-bit ([`Data32Channel32`]): 4 bytes per sample.
+/// - 24-bit ([`Data24Channel24`]): 3 bytes per sample.
+/// - 16-bit ([`Data16Channel16`]): 2 bytes per sample.
+/// - 8-bit ([`Data8Channel8`]): 1 byte per sample.
+///
+/// [`Data32Channel32`]: DataFormat::Data32Channel32
+/// [`Data24Channel24`]: DataFormat::Data24Channel24
+/// [`Data16Channel16`]: DataFormat::Data16Channel16
+/// [`Data8Channel8`]: DataFormat::Data8Channel8
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(esp32s2)]
 pub enum DataFormat {
-    /// 32-bit data width and 32-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 32-bit in-memory sample width (4 bytes per
+    /// sample).
     Data32Channel32,
-    /// 24-bit data width and 24-bit channel width.
+    /// 24-bit on-wire slot width (24 BCLK cycles) and 24-bit in-memory sample width (3 bytes packed
+    /// per sample).
     Data24Channel24,
-    /// 16-bit data width and 16-bit channel width.
+    /// 16-bit on-wire slot width (16 BCLK cycles) and 16-bit in-memory sample width (2 bytes per
+    /// sample).
     Data16Channel16,
-    /// 8-bit data width and 8-bit channel width.
+    /// 8-bit on-wire slot width (8 BCLK cycles) and 8-bit in-memory sample width (1 byte per
+    /// sample).
     Data8Channel8,
 }
 
-/// Supported data formats
+/// Supported I2S data formats.
+///
+/// Each format defines the on-wire slot width (`Data{X}`) and the in-memory sample width
+/// (`Channel{Y}`). On the ESP32, each slot on the wire matches the sample data width in memory (`X
+/// == Y`).
+///
+/// - **`Data{X}` (on-wire slot width)**: The number of bit-clock (BCLK) cycles allocated to each
+///   channel slot on the physical line ([`Self::data_bits`]).
+/// - **`Channel{Y}` (in-memory sample width)**: The number of audio data bits per sample
+///   transferred to or from memory via DMA ([`Self::channel_bits`]).
+///
+/// In the DMA memory buffer, samples occupy:
+/// - 32-bit ([`Data32Channel32`]): 4 bytes per sample.
+/// - 16-bit ([`Data16Channel16`]): 2 bytes per sample.
+///
+/// [`Data32Channel32`]: DataFormat::Data32Channel32
+/// [`Data16Channel16`]: DataFormat::Data16Channel16
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(esp32)]
 pub enum DataFormat {
-    /// 32-bit data width and 32-bit channel width.
+    /// 32-bit on-wire slot width (32 BCLK cycles) and 32-bit in-memory sample width (4 bytes per
+    /// sample).
     Data32Channel32,
-    /// 16-bit data width and 16-bit channel width.
+    /// 16-bit on-wire slot width (16 BCLK cycles) and 16-bit in-memory sample width (2 bytes per
+    /// sample).
     Data16Channel16,
 }
 
 #[cfg(not(i2s_version = "1"))]
 impl DataFormat {
-    /// Returns the number of data bits for the selected data format.
+    /// Returns the on-wire slot width in bits (number of BCLK cycles per channel slot).
     pub fn data_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -634,7 +819,8 @@ impl DataFormat {
         }
     }
 
-    /// Returns the number of channel bits for the selected data format.
+    /// Returns the in-memory sample width in bits (active audio data bits per sample transferred
+    /// via DMA).
     pub fn channel_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -650,7 +836,7 @@ impl DataFormat {
 
 #[cfg(esp32s2)]
 impl DataFormat {
-    /// Returns the number of data bits for the selected data format.
+    /// Returns the on-wire slot width in bits (number of BCLK cycles per channel slot).
     pub fn data_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -660,7 +846,8 @@ impl DataFormat {
         }
     }
 
-    /// Returns the number of channel bits for the selected data format.
+    /// Returns the in-memory sample width in bits (active audio data bits per sample transferred
+    /// via DMA).
     pub fn channel_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -673,7 +860,7 @@ impl DataFormat {
 
 #[cfg(esp32)]
 impl DataFormat {
-    /// Returns the number of data bits for the selected data format.
+    /// Returns the on-wire slot width in bits (number of BCLK cycles per channel slot).
     pub fn data_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -681,7 +868,8 @@ impl DataFormat {
         }
     }
 
-    /// Returns the number of channel bits for the selected data format.
+    /// Returns the in-memory sample width in bits (active audio data bits per sample transferred
+    /// via DMA).
     pub fn channel_bits(&self) -> u8 {
         match self {
             DataFormat::Data32Channel32 => 32,
@@ -739,6 +927,20 @@ pub enum Polarity {
     ActiveHigh,
     /// The signal is low when active.
     ActiveLow,
+}
+
+/// Alignment of sample data within the on-wire slot when the in-memory sample width is less than
+/// the on-wire slot width.
+///
+/// See [`DataFormat`] for more details on padding and on-wire slot alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Alignment {
+    #[default]
+    /// Left aligned (MSB-aligned within the on-wire slot).
+    Left,
+    /// Right aligned (LSB-aligned within the on-wire slot).
+    Right,
 }
 
 /// I2S channels configuration
@@ -802,6 +1004,11 @@ impl Channels {
     fn active_count(&self) -> u8 {
         self.mask.count_ones() as u8
     }
+
+    #[cfg(not(i2s_version = "1"))]
+    pub(crate) const fn is_enabled(&self, ch: u8) -> bool {
+        self.mask & (1 << ch) != 0
+    }
 }
 
 /// Internal I2S peripheral configuration (TDM or PDM mode).
@@ -835,7 +1042,15 @@ pub struct TdmConfig {
     #[cfg(i2s_version = "1")]
     sample_rate: Rate,
 
-    /// Formats of the data.
+    /// Source clock for the shared module clock.
+    #[cfg(i2s_version = "1")]
+    clock_source: I2sClockSource,
+
+    /// Selects which module clock is routed to the MCLK pad.
+    #[cfg(not(i2s_version = "1"))]
+    mclk_out: MclkOut,
+
+    /// Data format configuring on-wire slot width and in-memory sample width.
     #[cfg(i2s_version = "1")]
     data_format: DataFormat,
 }
@@ -846,15 +1061,6 @@ impl Config {
             Self::Tdm(c) => c.validate(),
             #[cfg(any(i2s_supports_pdm_tx, i2s_supports_pdm_rx))]
             Self::Pdm(c) => c.validate(_info).map_err(ConfigError::Pdm),
-        }
-    }
-
-    #[cfg(i2s_version = "1")]
-    fn calculate_clock(&self) -> I2sClockDividers {
-        match self {
-            Self::Tdm(c) => c.calculate_clock(),
-            #[cfg(any(i2s_supports_pdm_tx, i2s_supports_pdm_rx))]
-            Self::Pdm(_) => unreachable!(),
         }
     }
 }
@@ -905,7 +1111,12 @@ impl TdmConfig {
 
     #[cfg(i2s_version = "1")]
     fn calculate_clock(&self) -> I2sClockDividers {
-        I2sClockDividers::new(self.sample_rate, 2, self.data_format.data_bits())
+        I2sClockDividers::new(
+            self.sample_rate,
+            2,
+            self.data_format.data_bits(),
+            self.clock_source,
+        )
     }
 
     /// Assigns the given value to the `sample_rate` field in both units.
@@ -929,7 +1140,9 @@ impl TdmConfig {
         }
     }
 
-    /// Assigns the given value to the `data_format` field in both units.
+    /// Assigns the given data format to both units.
+    ///
+    /// See [`DataFormat`] for details on on-wire slot width and in-memory sample width.
     #[must_use]
     #[cfg(not(i2s_version = "1"))]
     pub fn with_data_format(self, data_format: DataFormat) -> Self {
@@ -991,6 +1204,17 @@ impl TdmConfig {
             ..self
         }
     }
+
+    /// Assigns the given value to the `alignment` field in both units.
+    #[cfg(not(i2s_version = "1"))]
+    #[must_use]
+    pub fn with_alignment(self, alignment: Alignment) -> Self {
+        Self {
+            rx_config: self.rx_config.with_alignment(alignment),
+            tx_config: self.tx_config.with_alignment(alignment),
+            ..self
+        }
+    }
 }
 
 #[allow(clippy::derivable_impls)]
@@ -1002,6 +1226,10 @@ impl Default for TdmConfig {
             signal_loopback: false,
             #[cfg(i2s_version = "1")]
             sample_rate: Rate::from_hz(44100),
+            #[cfg(i2s_version = "1")]
+            clock_source: I2sClockSource::default(),
+            #[cfg(not(i2s_version = "1"))]
+            mclk_out: MclkOut::default(),
             #[cfg(i2s_version = "1")]
             data_format: DataFormat::Data16Channel16,
         }
@@ -1017,10 +1245,14 @@ pub struct TdmUnitConfig {
     #[cfg(not(i2s_version = "1"))]
     sample_rate: Rate,
 
+    /// Source clock for this unit's module clock.
+    #[cfg(not(i2s_version = "1"))]
+    clock_source: I2sClockSource,
+
     /// I2S channels configuration.
     channels: Channels,
 
-    /// Formats of the data.
+    /// Data format configuring on-wire slot width and in-memory sample width.
     #[cfg(not(i2s_version = "1"))]
     data_format: DataFormat,
 
@@ -1040,6 +1272,11 @@ pub struct TdmUnitConfig {
     /// Bit order of the data.
     #[cfg(not(i2s_version = "1"))]
     bit_order: BitOrder,
+
+    /// Alignment of sample data within the on-wire slot. Only relevant when sample width is less
+    /// than slot width.
+    #[cfg(not(i2s_version = "1"))]
+    alignment: Alignment,
 }
 
 /// Alias for [`TdmUnitConfig`] (TDM mode unit configuration).
@@ -1051,6 +1288,8 @@ impl TdmUnitConfig {
         Self {
             #[cfg(not(i2s_version = "1"))]
             sample_rate: Rate::from_hz(44100),
+            #[cfg(not(i2s_version = "1"))]
+            clock_source: I2sClockSource::default(),
             channels: Channels::STEREO,
             #[cfg(not(i2s_version = "1"))]
             data_format: DataFormat::Data16Channel16,
@@ -1061,6 +1300,8 @@ impl TdmUnitConfig {
             endianness: Endianness::LittleEndian,
             #[cfg(not(i2s_version = "1"))]
             bit_order: BitOrder::MsbFirst,
+            #[cfg(not(i2s_version = "1"))]
+            alignment: Alignment::Left,
         }
     }
 
@@ -1121,6 +1362,7 @@ impl TdmUnitConfig {
             self.sample_rate,
             self.channels.count,
             self.data_format.data_bits(),
+            self.clock_source,
         )
     }
 }
@@ -1268,9 +1510,9 @@ impl<'d> I2s<'d, Blocking> {
         channel: I2sMasterErased<'d>,
         config: Config,
     ) -> Result<Self, ConfigError> {
-        let channel = Channel::new(channel);
+        let mut channel = Channel::new(channel);
         let i2s = i2s.degrade();
-        channel.runtime_ensure_compatible(i2s.dma_peripheral());
+        channel.connect(i2s.dma_peripheral());
 
         // on ESP32-C3 / ESP32-S3 and later RX and TX are independent and
         // could be configured totally independently but for now handle all
@@ -1283,20 +1525,25 @@ impl<'d> I2s<'d, Blocking> {
 
         i2s.info().set_master();
         i2s.info().configure(&config)?;
-        match &config {
-            Config::Tdm(_) => {
-                i2s.info().update_tx();
-                i2s.info().update_rx();
-            }
+
+        let clock = i2s.info().clock_instance;
+        let (req_tx, req_rx) = match &config {
+            Config::Tdm(_) => (true, true),
             #[cfg(any(i2s_supports_pdm_tx, i2s_supports_pdm_rx))]
-            Config::Pdm(c) => {
-                if c.tx.is_some() {
-                    i2s.info().update_tx();
-                }
-                if c.rx.is_some() {
-                    i2s.info().update_rx();
-                }
-            }
+            Config::Pdm(c) => (c.tx.is_some(), c.rx.is_some()),
+        };
+
+        // `tx_update` / `rx_update` copy APB registers into the I2S clock domain. The
+        // module clock of that direction must run, or the self-clearing bit never
+        // clears.
+        let rx_clk_guard = req_rx.then(|| I2sDirClkGuard::request_rx(clock));
+        let tx_clk_guard = req_tx.then(|| I2sDirClkGuard::request_tx(clock));
+
+        if req_tx {
+            i2s.info().update_tx();
+        }
+        if req_rx {
+            i2s.info().update_rx();
         }
 
         Ok(Self {
@@ -1304,6 +1551,9 @@ impl<'d> I2s<'d, Blocking> {
                 i2s: unsafe { i2s.clone_unchecked() },
                 rx_channel: channel.rx,
                 guard: rx_guard,
+                clk_guard: rx_clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                mclk_out_guard: None,
                 #[cfg(i2s_version = "1")]
                 data_format: match config {
                     Config::Tdm(c) => c.data_format,
@@ -1315,11 +1565,24 @@ impl<'d> I2s<'d, Blocking> {
                 i2s,
                 tx_channel: channel.tx,
                 guard: tx_guard,
+                clk_guard: tx_clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                mclk_out_guard: None,
                 #[cfg(i2s_version = "1")]
                 data_format: match config {
                     Config::Tdm(c) => c.data_format,
                     #[cfg(any(i2s_supports_pdm_tx, i2s_supports_pdm_rx))]
                     Config::Pdm(_) => DataFormat::Data16Channel16,
+                },
+                #[cfg(i2s_version = "1")]
+                sample_period_cycles: match config {
+                    Config::Tdm(c) => sample_period_cycles(c.sample_rate),
+                    #[cfg(any(i2s_supports_pdm_tx, i2s_supports_pdm_rx))]
+                    Config::Pdm(c) => sample_period_cycles(match (c.tx, c.rx) {
+                        (Some(tx), _) => tx.clock.sample_rate,
+                        (None, Some(rx)) => rx.clock.sample_rate,
+                        (None, None) => unreachable!(),
+                    }),
                 },
             },
         })
@@ -1332,6 +1595,9 @@ impl<'d> I2s<'d, Blocking> {
                 i2s: self.i2s_rx.i2s,
                 rx_channel: self.i2s_rx.rx_channel.into_async(),
                 guard: self.i2s_rx.guard,
+                clk_guard: self.i2s_rx.clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                mclk_out_guard: self.i2s_rx.mclk_out_guard,
                 #[cfg(i2s_version = "1")]
                 data_format: self.i2s_rx.data_format,
             },
@@ -1339,8 +1605,13 @@ impl<'d> I2s<'d, Blocking> {
                 i2s: self.i2s_tx.i2s,
                 tx_channel: self.i2s_tx.tx_channel.into_async(),
                 guard: self.i2s_tx.guard,
+                clk_guard: self.i2s_tx.clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                mclk_out_guard: self.i2s_tx.mclk_out_guard,
                 #[cfg(i2s_version = "1")]
                 data_format: self.i2s_tx.data_format,
+                #[cfg(i2s_version = "1")]
+                sample_period_cycles: self.i2s_tx.sample_period_cycles,
             },
         }
     }
@@ -1394,6 +1665,21 @@ where
 
         self.i2s_tx.i2s.info().mclk.connect_to(&mclk);
 
+        self.request_mclk_out()
+    }
+
+    /// Requests the MCLK pad output, on the chips that gate it as a separate clock.
+    #[cfg(all(not(esp32), i2s_version = "1"))]
+    fn request_mclk_out(self) -> Self {
+        self
+    }
+
+    /// Requests the MCLK pad output, on the chips that gate it as a separate clock.
+    #[cfg(all(not(esp32), not(i2s_version = "1")))]
+    fn request_mclk_out(mut self) -> Self {
+        let guard = I2sMclkOutGuard::request(self.i2s_tx.i2s.info().clock_instance);
+        self.i2s_tx.mclk_out_guard = Some(guard.clone());
+        self.i2s_rx.mclk_out_guard = Some(guard);
         self
     }
 
@@ -1439,6 +1725,14 @@ where
     }
 }
 
+/// The sample period in CPU cycles, rounded up.
+#[cfg(i2s_version = "1")]
+pub(crate) fn sample_period_cycles(sample_rate: Rate) -> u32 {
+    crate::clock::cpu_clock()
+        .as_hz()
+        .div_ceil(sample_rate.as_hz())
+}
+
 /// I2S TX channel.
 pub struct I2sTx<'d, Dm>
 where
@@ -1447,8 +1741,13 @@ where
     i2s: AnyI2s<'d>,
     tx_channel: ChannelTx<Dm, <I2sMasterErased<'d> as DmaChannel>::Tx>,
     _guard: PeripheralGuard,
+    _clk_guard: Option<I2sDirClkGuard>,
+    #[cfg(not(i2s_version = "1"))]
+    _mclk_out_guard: Option<I2sMclkOutGuard>,
     #[cfg(i2s_version = "1")]
     data_format: DataFormat,
+    #[cfg(i2s_version = "1")]
+    sample_period_cycles: u32,
 }
 
 impl<'d> I2sTx<'d, Async> {
@@ -1458,8 +1757,13 @@ impl<'d> I2sTx<'d, Async> {
             i2s: self.i2s,
             tx_channel: self.tx_channel.into_blocking(),
             _guard: self._guard,
+            _clk_guard: self._clk_guard,
+            #[cfg(not(i2s_version = "1"))]
+            _mclk_out_guard: self._mclk_out_guard,
             #[cfg(i2s_version = "1")]
             data_format: self.data_format,
+            #[cfg(i2s_version = "1")]
+            sample_period_cycles: self.sample_period_cycles,
         }
     }
 }
@@ -1487,14 +1791,17 @@ where
         self.i2s.info().reset_tx();
         let res = unsafe {
             self.tx_channel
-                .prepare_transfer(self.i2s.dma_peripheral(), &mut buffer)
+                .prepare_transfer(&mut buffer)
                 .and_then(|_| self.tx_channel.start_transfer())
         };
         if let Err(err) = res {
             return Err((Error::DmaError(err), self, buffer));
         }
 
-        self.i2s.info().tx_start();
+        self.i2s.info().tx_start(
+            #[cfg(i2s_version = "1")]
+            self.sample_period_cycles,
+        );
 
         Ok(I2sTxDmaTransfer {
             i2s_tx: ManuallyDrop::new(self),
@@ -1512,6 +1819,16 @@ where
             self.data_format,
         )
     }
+
+    /// Applies a DMA configuration to the TX half of the DMA channel.
+    ///
+    /// # Errors
+    ///
+    /// [`DmaConfigError`] when the channel cannot apply the configuration.
+    #[instability::unstable]
+    pub fn apply_dma_config(&mut self, config: &DmaConfig) -> Result<(), DmaConfigError> {
+        self.tx_channel.apply_config(config)
+    }
 }
 
 /// I2S RX channel.
@@ -1522,6 +1839,9 @@ where
     i2s: AnyI2s<'d>,
     rx_channel: ChannelRx<Dm, <I2sMasterErased<'d> as DmaChannel>::Rx>,
     _guard: PeripheralGuard,
+    _clk_guard: Option<I2sDirClkGuard>,
+    #[cfg(not(i2s_version = "1"))]
+    _mclk_out_guard: Option<I2sMclkOutGuard>,
     #[cfg(i2s_version = "1")]
     data_format: DataFormat,
 }
@@ -1533,6 +1853,9 @@ impl<'d> I2sRx<'d, Async> {
             i2s: self.i2s,
             rx_channel: self.rx_channel.into_blocking(),
             _guard: self._guard,
+            _clk_guard: self._clk_guard,
+            #[cfg(not(i2s_version = "1"))]
+            _mclk_out_guard: self._mclk_out_guard,
             #[cfg(i2s_version = "1")]
             data_format: self.data_format,
         }
@@ -1570,7 +1893,7 @@ where
 
         let res = unsafe {
             self.rx_channel
-                .prepare_transfer(self.i2s.dma_peripheral(), &mut buffer)
+                .prepare_transfer(&mut buffer)
                 .and_then(|_| self.rx_channel.start_transfer())
         };
         if let Err(err) = res {
@@ -1595,6 +1918,16 @@ where
             #[cfg(i2s_version = "1")]
             self.data_format,
         )
+    }
+
+    /// Applies a DMA configuration to the RX half of the DMA channel.
+    ///
+    /// # Errors
+    ///
+    /// [`DmaConfigError`] when the channel cannot apply the configuration.
+    #[instability::unstable]
+    pub fn apply_dma_config(&mut self, config: &DmaConfig) -> Result<(), DmaConfigError> {
+        self.rx_channel.apply_config(config)
     }
 }
 
@@ -1630,6 +1963,7 @@ for_each_i2s! {
                     pdm_rx: $pdm_rx,
                     pcm2pdm: $pcm2pdm,
                     pdm2pcm: $pdm2pcm,
+                    clock_instance: crate::clock::ll::I2sInstance::$sys,
                 };
                 &INFO
             }
@@ -1671,6 +2005,95 @@ impl AnyI2s<'_> {
     }
 }
 
+/// Keeps the module clock of one direction enabled.
+///
+/// Both directions share a single module clock on `i2s_version = "1"`, and the clock tree counts
+/// the requests, so a guard per direction is correct on every chip.
+pub(crate) struct I2sDirClkGuard {
+    clock: crate::clock::ll::I2sInstance,
+    #[cfg(not(i2s_version = "1"))]
+    tx: bool,
+}
+
+impl I2sDirClkGuard {
+    pub(crate) fn request_tx(clock: crate::clock::ll::I2sInstance) -> Self {
+        Self::request(clock, true)
+    }
+
+    fn request_rx(clock: crate::clock::ll::I2sInstance) -> Self {
+        Self::request(clock, false)
+    }
+
+    fn request(clock: crate::clock::ll::I2sInstance, tx: bool) -> Self {
+        crate::clock::ll::ClockTree::with(|clocks| {
+            cfg_select! {
+                i2s_version = "1" => {
+                    let _ = tx;
+                    clock.request_mclk(clocks);
+                }
+                _ => {
+                    if tx {
+                        clock.request_tx_clk(clocks);
+                    } else {
+                        clock.request_rx_clk(clocks);
+                    }
+                }
+            }
+        });
+
+        Self {
+            clock,
+            #[cfg(not(i2s_version = "1"))]
+            tx,
+        }
+    }
+}
+
+impl Drop for I2sDirClkGuard {
+    fn drop(&mut self) {
+        crate::clock::ll::ClockTree::with(|clocks| {
+            cfg_select! {
+                i2s_version = "1" => self.clock.release_mclk(clocks),
+                _ => {
+                    if self.tx {
+                        self.clock.release_tx_clk(clocks);
+                    } else {
+                        self.clock.release_rx_clk(clocks);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Keeps the MCLK pad output enabled.
+#[cfg(not(i2s_version = "1"))]
+pub(crate) struct I2sMclkOutGuard {
+    clock: crate::clock::ll::I2sInstance,
+}
+
+#[cfg(not(i2s_version = "1"))]
+impl I2sMclkOutGuard {
+    fn request(clock: crate::clock::ll::I2sInstance) -> Self {
+        crate::clock::ll::ClockTree::with(|clocks| clock.request_mclk_out(clocks));
+        Self { clock }
+    }
+}
+
+#[cfg(not(i2s_version = "1"))]
+impl Clone for I2sMclkOutGuard {
+    fn clone(&self) -> Self {
+        Self::request(self.clock)
+    }
+}
+
+#[cfg(not(i2s_version = "1"))]
+impl Drop for I2sMclkOutGuard {
+    fn drop(&mut self) {
+        crate::clock::ll::ClockTree::with(|clocks| self.clock.release_mclk_out(clocks));
+    }
+}
+
 pub(crate) mod private {
     use super::*;
 
@@ -1681,8 +2104,13 @@ pub(crate) mod private {
         pub i2s: AnyI2s<'d>,
         pub tx_channel: ChannelTx<Dm, <I2sMasterErased<'d> as DmaChannel>::Tx>,
         pub(crate) guard: PeripheralGuard,
+        pub(crate) clk_guard: Option<I2sDirClkGuard>,
+        #[cfg(not(i2s_version = "1"))]
+        pub(crate) mclk_out_guard: Option<I2sMclkOutGuard>,
         #[cfg(i2s_version = "1")]
         pub(crate) data_format: DataFormat,
+        #[cfg(i2s_version = "1")]
+        pub(crate) sample_period_cycles: u32,
     }
 
     impl<'d, Dm> TxCreator<'d, Dm>
@@ -1695,8 +2123,13 @@ pub(crate) mod private {
                 i2s: self.i2s,
                 tx_channel: self.tx_channel,
                 _guard: PeripheralGuard::new(peripheral),
+                _clk_guard: self.clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                _mclk_out_guard: self.mclk_out_guard,
                 #[cfg(i2s_version = "1")]
                 data_format: self.data_format,
+                #[cfg(i2s_version = "1")]
+                sample_period_cycles: self.sample_period_cycles,
             }
         }
 
@@ -1760,6 +2193,9 @@ pub(crate) mod private {
         pub i2s: AnyI2s<'d>,
         pub rx_channel: ChannelRx<Dm, <I2sMasterErased<'d> as DmaChannel>::Rx>,
         pub(crate) guard: PeripheralGuard,
+        pub(crate) clk_guard: Option<I2sDirClkGuard>,
+        #[cfg(not(i2s_version = "1"))]
+        pub(crate) mclk_out_guard: Option<I2sMclkOutGuard>,
         #[cfg(i2s_version = "1")]
         pub(crate) data_format: DataFormat,
     }
@@ -1774,6 +2210,9 @@ pub(crate) mod private {
                 i2s: self.i2s,
                 rx_channel: self.rx_channel,
                 _guard: PeripheralGuard::new(peripheral),
+                _clk_guard: self.clk_guard,
+                #[cfg(not(i2s_version = "1"))]
+                _mclk_out_guard: self.mclk_out_guard,
                 #[cfg(i2s_version = "1")]
                 data_format: self.data_format,
             }
@@ -1836,6 +2275,10 @@ pub(crate) mod private {
         }
     }
 
+    /// The divider from the module clock source to MCLK and BCLK.
+    ///
+    /// MCLK is `sclk / (mclk_divider + numerator / denominator)`, and BCLK is
+    /// `MCLK / bclk_divider`.
     pub struct I2sClockDividers {
         pub(crate) mclk_divider: u32,
         pub(crate) bclk_divider: u32,
@@ -1844,30 +2287,35 @@ pub(crate) mod private {
     }
 
     impl I2sClockDividers {
-        pub fn new(sample_rate: Rate, channels: u8, data_bits: u8) -> I2sClockDividers {
+        pub fn new(
+            sample_rate: Rate,
+            channels: u8,
+            data_bits: u8,
+            source: I2sClockSource,
+        ) -> I2sClockDividers {
             // this loosely corresponds to `i2s_std_calculate_clock` and
             // `i2s_ll_tx_set_mclk` in esp-idf
 
             // If data_bits is a power of two, use 256 as the mclk_multiple
             // If data_bits is 24, use 192 (24 * 8) as the mclk_multiple
             let mclk_multiple = if data_bits == 24 { 192 } else { 256 };
-            let sclk = crate::soc::i2s_sclk_frequency();
 
             let rate = sample_rate.as_hz();
 
             let bclk = rate * channels as u32 * data_bits as u32;
             let mclk = rate * mclk_multiple;
 
-            I2sClockDividers::from_frequencies(sclk, mclk, mclk / bclk)
+            I2sClockDividers::from_frequencies(source_frequency(source), mclk, mclk / bclk)
         }
 
         pub(crate) fn from_frequencies(sclk: u32, mclk: u32, bclk_divider: u32) -> Self {
-            let divider = FractionalDivider::new(sclk, mclk, I2S_LL_MCLK_DIVIDER_MAX as u32);
+            let divider = FractionalDivider::new(sclk, mclk, super::mclk_max_denominator());
 
             I2sClockDividers {
                 mclk_divider: divider.integer,
                 bclk_divider,
-                denominator: divider.denominator,
+                // An integer divider is described as `0 / 1`, not as `0 / 0`.
+                denominator: divider.denominator.max(1),
                 numerator: divider.numerator,
             }
         }

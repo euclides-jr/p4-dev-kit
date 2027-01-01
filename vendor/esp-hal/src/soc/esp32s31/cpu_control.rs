@@ -1,5 +1,3 @@
-#[cfg(feature = "unstable")]
-use crate::system::multi_core;
 use crate::{
     peripherals::{HP_SYS, HP_SYS_CLKRST, LP_AON_CLK_RST, PMU},
     system::Cpu,
@@ -25,8 +23,7 @@ pub(crate) unsafe fn internal_park_core(core: Cpu, park: bool) {
     }
 }
 
-#[instability::unstable]
-pub fn is_running(core: Cpu) -> bool {
+pub(crate) fn is_running(core: Cpu) -> bool {
     let stall = PMU::regs().cpu_stall_sw().read();
     let code = match core {
         Cpu::ProCpu => stall.hpcore0_sw_stall_code().bits(),
@@ -66,6 +63,28 @@ pub(crate) fn pre_system_reset() {
     crate::rom::ets_set_appcpu_boot_addr(0);
 }
 
+/// Releases core 1 from reset after a CPU-domain power-down wake.
+///
+/// esp-idf keys this on `core_id == 0` in both the initiator and the helper paths.
+#[cfg(all(
+    cpu_retention = "software",
+    multi_core,
+    supports_cpu_power_down,
+    feature = "rt"
+))]
+#[crate::ram(unstable(checked))]
+pub(crate) fn restart_core1_after_wake() {
+    if Cpu::current() != Cpu::ProCpu {
+        return;
+    }
+    HP_SYS_CLKRST::regs().hpcore1_ctrl0().modify(|_, w| {
+        w.core1_cpu_clk_en()
+            .set_bit()
+            .core1_global_rst_en()
+            .clear_bit()
+    });
+}
+
 pub(crate) fn disable_core1() {
     // ESP-IDF single-core mode disables both Core 1 clocks and holds the core
     // in global reset.
@@ -79,8 +98,26 @@ pub(crate) fn disable_core1() {
     });
 }
 
-#[cfg(feature = "unstable")]
+/// Starts Core 1 at `entry_point`. Core 1 stays stalled until the caller unstalls it.
 pub(crate) fn start_core1(entry_point: *const u32) {
+    // The stall holds Core 1 until the ROM can read the new entry point.
+    unsafe { internal_park_core(Cpu::AppCpu, true) };
+
+    // A release from global reset does not restart a core that ran before.
+    if HP_SYS_CLKRST::regs()
+        .hpcore1_ctrl0()
+        .read()
+        .core1_global_rst_en()
+        .bit_is_clear()
+    {
+        LP_AON_CLK_RST::regs()
+            .hpcore1_reset_ctrl()
+            .modify(|_, w| w.hpcore1_sw_reset().set_bit());
+    }
+
+    // Core 1's ROM waits for this address before handing control to the app.
+    crate::rom::ets_set_appcpu_boot_addr(entry_point as u32);
+
     // Enable both clocks and release Core 1 from global reset.
     HP_SYS_CLKRST::regs().hpcore1_ctrl0().modify(|_, w| {
         w.core1_cpu_clk_en()
@@ -90,64 +127,4 @@ pub(crate) fn start_core1(entry_point: *const u32) {
             .core1_global_rst_en()
             .clear_bit()
     });
-
-    // Core 1's ROM waits for this address before handing control to the app.
-    crate::rom::ets_set_appcpu_boot_addr(entry_point as u32);
-}
-
-/// Core 1 entry point set as the boot address.
-///
-/// ROM jumps here directly, bypassing `_start`, so initialize `gp` and the FPU
-/// before entering regular Rust.
-#[unsafe(naked)]
-#[cfg(feature = "unstable")]
-pub(crate) extern "C" fn start_core1_init<F>() -> !
-where
-    F: FnOnce(),
-{
-    core::arch::naked_asm!(
-        ".option push",
-        ".option norelax",
-        "la gp, __global_pointer$",
-        ".option pop",
-        // Follow IDF's FPU initialization, enable it in Initial state, touch
-        // fcsr (which makes the state Dirty), then clear the dirty bit to
-        // leave mstatus.FS in Clean state (0b10).
-        "li t0, 0x2000",
-        "csrs mstatus, t0",
-        "li t0, 1",
-        "csrw fcsr, t0",
-        "li t0, 0x2000",
-        "csrc mstatus, t0",
-        "la t0, {stack_top}",
-        "lw sp, 0(t0)",
-        "j {init}",
-        stack_top = sym multi_core::APP_CORE_STACK_TOP,
-        init = sym start_core1_init_impl::<F>,
-    )
-}
-
-#[cfg(feature = "unstable")]
-fn start_core1_init_impl<F>() -> !
-where
-    F: FnOnce(),
-{
-    crate::soc::enable_branch_predictor();
-    crate::rom::ets_set_appcpu_boot_addr(0);
-
-    unsafe {
-        #[cfg(all(feature = "rt", stack_guard_monitoring))]
-        {
-            let guard =
-                multi_core::APP_CORE_STACK_GUARD.load(core::sync::atomic::Ordering::Acquire);
-            guard.write_volatile(esp_config::esp_config_int!(
-                u32,
-                "ESP_HAL_CONFIG_STACK_GUARD_VALUE"
-            ));
-            crate::debugger::set_stack_watchpoint(guard as usize);
-        }
-        crate::interrupt::init_vectoring();
-    }
-
-    unsafe { multi_core::CpuControl::start_core1_run::<F>() }
 }

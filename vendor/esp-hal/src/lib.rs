@@ -157,6 +157,40 @@ fn main() -> ! {
 #![doc = ""]
 #![doc = include_str!(concat!(env!("OUT_DIR"), "/esp_hal_config_table.md"))]
 #![doc = ""]
+//! ## Optimization level
+//!
+//! Some operations suspend the caches or change the MSPI clocks. The code that runs in that time
+//! must not call code in flash. The documentation of each operation with this requirement links to
+//! this section.
+//!
+//! To use these operations, build esp-hal at `opt-level` 2 or 3 in each profile. At `opt-level` 0
+//! or 1, each of these operations panics. At `opt-level` `s` or `z`, the link can fail with
+//! `prohibited cross reference from '.rwtext.checked'` and the name of a helper function.
+#![cfg_attr(
+    xtensa,
+    doc = "GNU ld, the default linker for the ESP32, ESP32-S2 and ESP32-S3, finds only some of these",
+    doc = "calls. The link can then pass, and the chip locks up at run time."
+)]
+//! The `Cargo.toml` of the application can set the level for esp-hal only:
+//!
+//! ```toml
+//! [profile.dev.package.esp-hal]
+//! opt-level = 2
+//!
+//! [profile.release.package.esp-hal]
+//! opt-level = 2
+//! ```
+//!
+//! With `-Z stack-protector`, the code of these operations is instrumented too. If it detects
+//! stack corruption while the caches are suspended, the panic handler cannot run, because it lives
+//! in flash, and the chip locks up instead of reporting the corruption.
+#![cfg_attr(
+    psram_supports_code_in_psram,
+    doc = "",
+    doc = "The `code-in-psram` option needs this level in every build, because its start-up runs",
+    doc = "in every firmware. The build stops at `opt-level` 0 or 1."
+)]
+#![doc = ""]
 //! ## Don't use `core::mem::forget`
 //!
 //! You should never use `core::mem::forget` on any type defined in [esp crates].
@@ -259,7 +293,7 @@ use core::marker::PhantomData;
 
 pub use esp_metadata_generated::chip;
 use esp_rom_sys as _;
-#[cfg_attr(esp32s31, allow(unused))]
+#[allow(unused)]
 pub(crate) use unstable_driver;
 pub(crate) use unstable_module;
 
@@ -293,6 +327,10 @@ pub mod clock;
 pub mod gpio;
 #[cfg(i2c_master_driver_supported)]
 pub mod i2c;
+// The I2S driver is unstable, but its clock tree nodes are part of every build.
+#[cfg(i2s_driver_supported)]
+#[path = "i2s/clocks/mod.rs"]
+mod i2s_clocks;
 pub mod peripherals;
 #[cfg(all(
     feature = "unstable",
@@ -345,6 +383,8 @@ unstable_module! {
     pub mod analog;
     #[cfg(any(systimer_driver_supported, timergroup_driver_supported))]
     pub mod timer;
+    #[cfg(temp_sensor_driver_supported)]
+    pub mod tsens;
     #[cfg(soc_has_lpwr)]
     pub mod rtc_cntl;
     #[cfg(dma_driver_supported)]
@@ -368,13 +408,23 @@ unstable_driver! {
     pub mod aes;
     #[cfg(assist_debug_driver_supported)]
     pub mod assist_debug;
+    #[cfg(canfd_driver_supported)]
+    pub mod canfd;
+    #[cfg(cordic_driver_supported)]
+    pub mod cordic;
     pub mod delay;
+    #[cfg(dma2d_driver_supported)]
+    pub mod dma2d;
     #[cfg(ecc_driver_supported)]
     pub mod ecc;
+    #[cfg(flash_driver_supported)]
+    pub mod flash;
     #[cfg(hmac_driver_supported)]
     pub mod hmac;
     #[cfg(i2s_driver_supported)]
     pub mod i2s;
+    #[cfg(jpeg_driver_supported)]
+    pub mod jpeg;
     #[cfg(soc_has_lcd_cam)]
     pub mod lcd_cam;
     #[cfg(ledc_driver_supported)]
@@ -385,6 +435,8 @@ unstable_driver! {
     pub mod parl_io;
     #[cfg(pcnt_driver_supported)]
     pub mod pcnt;
+    #[cfg(pixel_accelerator_driver_supported)]
+    pub mod ppa;
     #[cfg(rmt_driver_supported)]
     pub mod rmt;
     #[cfg(rsa_driver_supported)]
@@ -399,8 +451,6 @@ unstable_driver! {
     pub mod touch;
     #[cfg(soc_has_trace0)]
     pub mod trace;
-    #[cfg(soc_has_tsens)]
-    pub mod tsens;
     #[cfg(twai_driver_supported)]
     pub mod twai;
     #[cfg(any(
@@ -493,6 +543,19 @@ WARNING: use --release
   slower than release, and may cause issues with timing-sensitive
   peripherals or devices.
 "}
+
+/// Panics if esp-hal is built at `opt-level` 0 or 1, because `operation` needs `opt-level` 2 or 3.
+#[inline(always)]
+#[track_caller]
+pub(crate) fn needs_optimized_build(operation: &str) {
+    if cfg!(is_debug_build) {
+        panic!(
+            "{} needs esp-hal built at opt-level 2 or 3. See \"Optimization level\" in the esp-hal \
+             documentation.",
+            operation
+        );
+    }
+}
 
 /// A marker trait for driver modes.
 ///
@@ -642,6 +705,15 @@ pub mod __macro_implementation {
 
     pub const fn assert_is_uninit<T: super::Uninit>() {}
 
+    // A PSRAM static needs the code-in-PSRAM start-up, which maps PSRAM before `main`, then copies
+    // or zeroes the static.
+    #[instability::unstable]
+    pub const fn assert_psram_available() {
+        if !cfg!(code_in_psram) {
+            core::panic!("`ram(unstable(psram))` needs the `code-in-psram` option");
+        }
+    }
+
     #[cfg(feature = "rt")]
     #[cfg(riscv)]
     pub use esp_riscv_rt::entry as __entry;
@@ -767,7 +839,7 @@ pub fn init(config: Config) -> Peripherals {
     );
 
     #[cfg(soc_cpu_has_branch_predictor)]
-    crate::soc::enable_branch_predictor();
+    crate::soc::branch_predictor::enable();
 
     // Have we already overflown the stack?
     #[cfg(init_stack_ptr_range_check)]
@@ -784,6 +856,9 @@ pub fn init(config: Config) -> Peripherals {
     let mut peripherals = Peripherals::take();
 
     crate::clock::init(config.clock_config());
+
+    #[cfg(code_in_psram)]
+    crate::psram::adopt_started_psram();
 
     // RTC domain must be enabled before we try to disable
     let mut rtc = crate::rtc_cntl::Rtc::new(peripherals.RTC_TIMER.reborrow());
@@ -814,6 +889,9 @@ pub fn init(config: Config) -> Peripherals {
 
     #[cfg(all(riscv, write_vec_table_monitoring))]
     crate::soc::setup_trap_section_protection();
+
+    #[cfg(multi_core)]
+    crate::interrupt::ipc::install();
 
     peripherals
 }

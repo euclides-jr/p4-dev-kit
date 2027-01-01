@@ -2,11 +2,13 @@ use core::ops::Not;
 
 use crate::{
     peripherals::{LP_AON, PMU},
-    private::DropGuard,
     rtc_cntl::{
         Rtc,
-        rtc::{HpAnalog, HpSysCntlReg, HpSysPower, LpAnalog, LpSysPower},
-        sleep::{SleepKind, pmu_common::SleepTimeConfig},
+        rtc::{HpAnalog, HpBackupClk, HpSysCntlReg, HpSysPower, LpAnalog, LpSysPower},
+        sleep::{
+            SleepKind,
+            pmu_common::{SleepTimeConfig, request_sleep},
+        },
     },
     soc::{
         clocks::{self, ClockTree, SocRootClkConfig},
@@ -230,24 +232,8 @@ impl PowerSleepConfig {
         self.hp_sys.dig_power.set_aon_pd_en(pd_flags.pd_hp_aon());
         self.hp_sys.dig_power.set_top_pd_en(pd_flags.pd_top());
 
-        if pd_flags.pd_modem() {
-            // The modem (Wi-Fi/BLE) power domain is powered down during sleep, so
-            // isolate and retain its analog I2C buses as before.
-            self.hp_sys.clk.set_i2c_iso_en(true);
-            self.hp_sys.clk.set_i2c_retention(true);
-        } else {
-            // The modem power domain is kept on across (light-)sleep
-            // (`pd_modem == false`, the default). In that case its analog blocks -
-            // the BBPLL and the analog I2C buses used to (re)configure it - must be
-            // kept powered too, matching the `HP_MODEM` power state. Otherwise the
-            // radio comes back without a usable PLL and can no longer transmit
-            // (e.g. BLE advertising silently stops working) after wakeup.
-            self.hp_sys.clk.set_i2c_iso_en(false);
-            self.hp_sys.clk.set_i2c_retention(false);
-            self.hp_sys.clk.set_xpd_bb_i2c(true);
-            self.hp_sys.clk.set_xpd_bbpll_i2c(true);
-            self.hp_sys.clk.set_xpd_bbpll(true);
-        }
+        self.hp_sys.clk.set_i2c_iso_en(true);
+        self.hp_sys.clk.set_i2c_retention(true);
 
         self.hp_sys.xtal.set_xpd_xtal(pd_flags.pd_xtal().not());
 
@@ -260,7 +246,7 @@ impl PowerSleepConfig {
         self.lp_sys_sleep
             .dig_power
             .set_peri_pd_en(pd_flags.pd_lp_periph());
-        self.lp_sys_sleep.dig_power.set_mem_dslp(true);
+        self.lp_sys_sleep.dig_power.set_mem_dslp(false);
 
         self.lp_sys_sleep
             .clk_power
@@ -603,7 +589,10 @@ bitfield::bitfield! {
     /// Controls the power-down status of the high-performance peripheral power domain.
     pub u32, pd_hp_periph, set_pd_hp_periph: 3;
     /// Controls the power-down status of the CPU power domain.
-    pub u32, pd_cpu      , set_pd_cpu      : 4;
+    ///
+    /// Crate-private, because a light sleep needs CPU retention to power this domain down. A
+    /// power-down without retention loses the CPU state.
+    pub(crate) u32, pd_cpu, set_pd_cpu: 4;
     /// Controls the power-down status of the high-performance always-on domain.
     pub u32, pd_hp_aon   , set_pd_hp_aon   : 5;
     /// Controls the power-down status of memory group 0.
@@ -695,14 +684,15 @@ impl RtcSleepConfig {
         self.deep
     }
 
-    pub(crate) fn set_sleep_kind(&mut self, kind: SleepKind) {
-        self.deep = kind == SleepKind::Deep;
-    }
-
     pub(crate) fn base_settings(_rtc: &Rtc<'_>) {}
 
-    /// Finalize power-down flags, apply configuration based on the flags.
-    pub(crate) fn apply(&mut self) {
+    /// Selects the kind of the sleep, and what the sleep powers down.
+    ///
+    /// Sleep entry calls this before the hooks of the wakeup sources, so that a source can keep
+    /// powered what it needs.
+    pub(crate) fn set_sleep_kind(&mut self, kind: SleepKind) {
+        self.deep = kind == SleepKind::Deep;
+
         let lp_slow_uses_xtal32k = cfg_select! {
             use_xtal32k => ClockTree::with(|clocks| {
                 matches!(
@@ -737,28 +727,22 @@ impl RtcSleepConfig {
             // which is the dominant saving.
             self.pd_flags.set_pd_xtal(true);
             self.pd_flags.set_pd_rc_fast(true);
+            self.pd_flags
+                .set_pd_modem(crate::rtc_cntl::regdma::modem_power_down());
             self.pd_flags.set_pd_xtal32k(!lp_slow_uses_xtal32k);
         }
     }
 
-    /// Configures the wakeup options and requests the sleep.
+    /// Configures the wakeup and reject sources of the sleep.
     ///
-    /// The caller waits for the result of the request. The return value is a guard that restores
-    /// what sleep entry changed for the sleep only, so the caller keeps it until the sleep ends.
-    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) -> impl Sized {
-        let restore_clock_config = ClockTree::with(|clocks| {
-            let old_root = clocks.soc_root_clk();
-
+    /// [`Self::enter_sleep`] requests the sleep after this call. The caller calls
+    /// [`SavedState::restore`] on the return value after [`Self::finish_sleep`].
+    #[crate::ram]
+    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) -> SavedState {
+        let soc_root_clk = ClockTree::with(|clocks| {
+            let old = clocks.soc_root_clk();
             clocks::configure_soc_root_clk(clocks, SocRootClkConfig::Xtal);
-
-            // Restore the old clock settings when we return
-            DropGuard::new((), move |_| {
-                ClockTree::with(|clocks| {
-                    if let Some(old_root) = old_root {
-                        clocks::configure_soc_root_clk(clocks, old_root);
-                    }
-                });
-            })
+            old
         });
 
         // pmu_sleep_config_default + pmu_sleep_init.
@@ -786,6 +770,17 @@ impl RtcSleepConfig {
             AnalogSleepConfig::defaults_light_sleep(self.pd_flags).apply();
             DigitalSleepConfig::defaults_light_sleep(self.pd_flags).apply();
         }
+
+        // https://github.com/espressif/esp-idf/blob/ce2100d/components/esp_hw_support/lowpower/port/esp32c6/sleep_clock_icg.c#L40-L48
+        // https://github.com/espressif/esp-idf/blob/ce2100d/components/esp_hw_support/port/esp32c6/pmu_sleep.c#L299-L302
+        let mut icg_func = HpBackupClk::default();
+        icg_func.set_retention(!self.deep && clocks::wifi_pwr_clk_runs_in_sleep());
+        PMU::regs()
+            .hp_sleep_sysclk()
+            .modify(|_, w| w.hp_sleep_icg_sys_clock_en().bit(icg_func.0 != 0));
+        PMU::regs()
+            .hp_sleep_icg_hp_func()
+            .write(|w| unsafe { w.hp_sleep_dig_icg_func_en().bits(icg_func.0) });
 
         param.apply();
 
@@ -825,20 +820,51 @@ impl RtcSleepConfig {
 
         // Start entry into sleep mode
 
-        // pmu_ll_hp_set_sleep_enable
-        PMU::regs()
-            .slp_wakeup_cntl0()
-            .write(|w| w.sleep_req().bit(true));
+        SavedState { soc_root_clk }
+    }
 
-        restore_clock_config
+    /// Requests the sleep.
+    ///
+    /// The caller waits for the result of the request.
+    #[inline(always)]
+    pub(crate) fn enter_sleep(&self, _saved: &SavedState) -> bool {
+        request_sleep()
     }
 
     /// Cleans up after sleep.
+    #[inline(always)]
     pub(crate) fn finish_sleep(&self) {
-        // like esp-idf pmu_sleep_finish()
-        // In "pd_cpu lightsleep" and "deepsleep" modes we never get here
+        super::pmu_common::wait_for_efuse_idle();
 
         // The post-wake hook of the GPIO driver releases the pads that the sleep armed. Only that
         // driver knows which pads it prepared.
     }
 }
+
+/// The state that [`RtcSleepConfig::start_sleep`] changes for the length of the sleep.
+#[must_use]
+pub(crate) struct SavedState {
+    soc_root_clk: Option<SocRootClkConfig>,
+}
+
+impl SavedState {
+    /// Restores the state. Runs after a wakeup and after a rejected sleep.
+    pub(crate) fn restore(self) {
+        ClockTree::with(|clocks| {
+            clocks::reconfigure_pll(clocks);
+            if let Some(soc_root_clk) = self.soc_root_clk {
+                clocks::configure_soc_root_clk(clocks, soc_root_clk);
+            }
+        });
+    }
+}
+
+/// Requests a light sleep with CPU retention. The ESP32-C6 needs no steps around the request.
+#[inline(always)]
+pub(crate) fn pmu_sleep_start(_saved: &SavedState) -> bool {
+    request_sleep()
+}
+
+/// Runs the wake steps after a CPU power-down. The ESP32-C6 has no wake steps.
+#[inline(always)]
+pub(crate) fn pmu_sleep_finish(_saved: &SavedState) {}

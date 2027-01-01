@@ -1,5 +1,6 @@
 crate::unstable_module! {
     pub mod clocks;
+    pub mod trng;
 }
 
 pub(crate) mod cpu_control;
@@ -11,9 +12,7 @@ pub(crate) use esp32p4 as pac;
 #[cfg(feature = "rt")]
 pub(crate) fn riscv_preinit() {
     // workaround: this shouldn't be needed - done by the 2nd stage bootloader
-    unsafe {
-        cache_invalidate_addr(0x40000000, 64 * 1024 * 1024);
-    }
+    invalidate_cache_addr_unprotected(CACHE_MAP_L1_DCACHE, 0x40000000, 64 * 1024 * 1024);
 }
 
 pub(crate) fn pre_init() {
@@ -28,29 +27,43 @@ pub(crate) fn pre_init() {
     }
 }
 
-pub(crate) fn enable_branch_predictor() {
-    // Enable branch predictor
-    // Note that the branch predictor will start cache requests and needs to be disabled when
-    // the cache is disabled.
-    // MHCR: CSR 0x7c1
-    const MHCR_RS: u32 = 1 << 4; // R/W, address return stack set bit
-    const MHCR_BFE: u32 = 1 << 5; // R/W, allow predictive jump set bit
-    const MHCR_BTB: u32 = 1 << 12; // R/W, branch target prediction enable bit
-    unsafe {
-        core::arch::asm!("csrrs x0, 0x7c1, {0}", in(reg) MHCR_RS | MHCR_BFE | MHCR_BTB);
-    }
-}
-
-const CACHE_MAP_L1_ICACHE_0: u32 = 1 << 0;
-const CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
-const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
+pub(crate) const CACHE_MAP_L1_ICACHE_0: u32 = 1 << 0;
+pub(crate) const CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
+pub(crate) const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
 const CACHE_MAP_L2_CACHE: u32 = 1 << 5;
 
-// ROM range operations program the P4's shared cache synchronization engine.
-// DSI and GDMA can request them from different cores, including from interrupts.
-static CACHE_RANGE_LOCK: esp_sync::RawMutex = esp_sync::RawMutex::new();
+// The ROM cache function table, up to the L2 freeze functions. See `cache_internal_stub_table` in
+// ESP-IDF `esp_rom/esp32p4/include/esp32p4/rom/cache.h`.
+#[repr(C)]
+struct CacheInternalStubTable {
+    _unused: [usize; 20],
+    freeze_l2_cache_enable: unsafe extern "C" fn(mode: u32),
+    freeze_l2_cache_disable: unsafe extern "C" fn(),
+}
+
+unsafe extern "C" {
+    static rom_cache_internal_table_ptr: *const CacheInternalStubTable;
+}
+
+/// Freezes the L2 cache, which caches the external memory. An access to flash or PSRAM stalls
+/// until [`unfreeze_ext_mem_cache`].
+///
+/// The caller must run from RAM, and the other core must not run. The cores share the L1 data
+/// cache, which also caches internal RAM, and a stalled miss of the other core can block it.
+#[inline(always)]
+pub(crate) fn freeze_ext_mem_cache() {
+    // `CACHE_FREEZE_ACK_BUSY`: a cache miss stalls the requester.
+    const ACK_BUSY: u32 = 0;
+    unsafe { ((*rom_cache_internal_table_ptr).freeze_l2_cache_enable)(ACK_BUSY) };
+}
+
+#[inline(always)]
+pub(crate) fn unfreeze_ext_mem_cache() {
+    unsafe { ((*rom_cache_internal_table_ptr).freeze_l2_cache_disable)() };
+}
 
 /// Cache buses that back the value at `addr`.
+#[inline(always)]
 fn cache_l2_bus(addr: u32) -> u32 {
     let internal = memory_range!("DRAM").contains(&addr);
     if internal { 0 } else { CACHE_MAP_L2_CACHE }
@@ -58,56 +71,66 @@ fn cache_l2_bus(addr: u32) -> u32 {
 
 /// Writes back a specific range of data in the cache.
 pub(crate) unsafe fn cache_writeback_addr(addr: u32, size: u32) {
+    if crate::soc::is_uncached_ram_address(addr as usize) {
+        return;
+    }
+
+    // Local: complete CPU stores first, and write L1 back before L2, as ESP-IDF
+    // cache_ll_writeback_addr does.
     unsafe extern "C" {
         fn Cache_WriteBack_Addr(bus: u32, addr: u32, size: u32) -> i32;
     }
-
-    CACHE_RANGE_LOCK.lock(|| unsafe {
-        // Complete and publish CPU stores before asking ROM to clean dirty
-        // cache lines. The ROM call takes integer addresses, not Rust pointers.
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-        // Write L1 back before L2, matching ESP-IDF cache_ll_writeback_addr.
+    super::CACHE_SYNC_LOCK.lock(|| unsafe {
+        core::arch::asm!("fence iorw, iorw");
         assert_eq!(Cache_WriteBack_Addr(CACHE_MAP_L1_DCACHE, addr, size), 0);
         if cache_l2_bus(addr) != 0 {
             assert_eq!(Cache_WriteBack_Addr(CACHE_MAP_L2_CACHE, addr, size), 0);
         }
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        core::arch::asm!("fence iorw, iorw");
     });
+}
+
+/// Writes back the data caches over `addr..addr + size`.
+///
+/// The function takes no lock and is inlined. The code-in-PSRAM start-up can then call it before
+/// the code is in PSRAM.
+#[inline(always)]
+#[allow(dead_code, reason = "only used when code runs from PSRAM")]
+pub(crate) fn writeback_cache_addr_unprotected(addr: u32, size: u32) {
+    unsafe extern "C" {
+        fn Cache_WriteBack_Addr(bus: u32, addr: u32, size: u32) -> i32;
+    }
+    unsafe { Cache_WriteBack_Addr(CACHE_MAP_L1_DCACHE | cache_l2_bus(addr), addr, size) };
 }
 
 /// Invalidate a specific range of data in the cache.
 pub(crate) unsafe fn cache_invalidate_addr(addr: u32, size: u32) {
-    unsafe extern "C" {
-        fn Cache_Invalidate_Addr(bus: u32, addr: u32, size: u32);
+    if crate::soc::is_uncached_ram_address(addr as usize) {
+        return;
     }
 
-    CACHE_RANGE_LOCK.lock(|| unsafe {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-        Cache_Invalidate_Addr(CACHE_MAP_L1_DCACHE | cache_l2_bus(addr), addr, size);
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    super::CACHE_SYNC_LOCK.lock(|| {
+        unsafe { core::arch::asm!("fence iorw, iorw") };
+        invalidate_cache_addr_unprotected(CACHE_MAP_L1_DCACHE, addr, size);
+        unsafe { core::arch::asm!("fence iorw, iorw") };
     });
 }
 
 pub(crate) unsafe fn cache_invalidate_icache_addr(addr: u32, size: u32) {
-    unsafe extern "C" {
-        fn Cache_Invalidate_Addr(bus: u32, addr: u32, size: u32);
-    }
-
-    CACHE_RANGE_LOCK.lock(|| unsafe {
-        Cache_Invalidate_Addr(
-            CACHE_MAP_L1_ICACHE_0 | CACHE_MAP_L1_ICACHE_1 | cache_l2_bus(addr),
-            addr,
-            size,
-        );
+    super::CACHE_SYNC_LOCK.lock(|| {
+        invalidate_cache_addr_unprotected(CACHE_MAP_L1_ICACHE_0 | CACHE_MAP_L1_ICACHE_1, addr, size)
     });
 }
 
-#[cfg(i2s_driver_supported)]
-#[cfg_attr(not(feature = "unstable"), allow(unused))]
-pub(crate) fn i2s_sclk_frequency() -> u32 {
-    clocks::pll_f160m_frequency()
+/// Invalidates the L1 caches in `map` over `addr..addr + size`, and the L2 cache if it backs
+/// `addr`.
+///
+/// The function takes no lock and is inlined. The code-in-PSRAM start-up can then call it before
+/// the code is in PSRAM.
+#[inline(always)]
+pub(crate) fn invalidate_cache_addr_unprotected(map: u32, addr: u32, size: u32) {
+    unsafe extern "C" {
+        fn Cache_Invalidate_Addr(bus: u32, addr: u32, size: u32);
+    }
+    unsafe { Cache_Invalidate_Addr(map | cache_l2_bus(addr), addr, size) };
 }

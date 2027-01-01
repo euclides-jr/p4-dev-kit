@@ -7,16 +7,11 @@
 
 crate::unstable_module! {
     pub mod clocks;
+    pub mod trng;
 }
 pub(crate) mod regi2c;
 
 pub(crate) use esp32c61 as pac;
-
-#[cfg(i2s_driver_supported)]
-#[cfg_attr(not(feature = "unstable"), allow(unused))]
-pub(crate) fn i2s_sclk_frequency() -> u32 {
-    clocks::pll_f160m_frequency()
-}
 
 #[cfg(feature = "rt")]
 pub(crate) fn riscv_preinit() {}
@@ -37,19 +32,9 @@ pub(crate) fn pre_init() {
     crate::peripherals::PCR::regs()
         .reset_event_bypass()
         .modify(|_, w| w.reset_event_bypass().clear_bit());
-}
 
-pub(crate) fn enable_branch_predictor() {
-    // Enable branch predictor
-    // Note that the branch predictor will start cache requests and needs to be disabled when
-    // the cache is disabled.
-    // MHCR: CSR 0x7c1
-    const MHCR_RS: u32 = 1 << 4; // R/W, address return stack set bit
-    const MHCR_BFE: u32 = 1 << 5; // R/W, allow predictive jump set bit
-    const MHCR_BTB: u32 = 1 << 12; // R/W, branch target prediction enable bit
-    unsafe {
-        core::arch::asm!("csrrs x0, 0x7c1, {0}", in(reg) MHCR_RS | MHCR_BFE | MHCR_BTB);
-    }
+    // Mirrors ESP-IDF's `init_rng`, see <https://github.com/espressif/esp-idf/blob/8d7d8aef588/components/esp_hw_support/hw_random.c#L114-L120>
+    trng::rng_ll_enable();
 }
 
 /// Writes back a specific range of data in the cache.
@@ -62,6 +47,36 @@ pub unsafe fn cache_writeback_addr(addr: u32, size: u32) {
 
     unsafe {
         Cache_WriteBack_Addr(addr, size);
+    }
+}
+
+/// Writes back every dirty line of the cache.
+///
+/// The write-back runs twice, as in the ESP-IDF patch of the ROM function `Cache_WriteBack_All`.
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_rom/patches/esp_rom_cache_writeback_esp32c5_esp32c61_esp32h4.c#L35-L45>.
+#[crate::ram]
+pub(crate) fn cache_writeback_all() {
+    const CACHE_MAP_FLASH_CACHE: u32 = 1 << 4;
+
+    let cache = crate::peripherals::CACHE::regs();
+    cache
+        .cache_sync_map()
+        .write(|w| unsafe { w.bits(CACHE_MAP_FLASH_CACHE) });
+    cache.cache_sync_addr().write(|w| unsafe { w.bits(0) });
+    cache.cache_sync_size().write(|w| unsafe { w.bits(0) });
+    for _ in 0..2 {
+        // The register resets with `INVALIDATE_ENA` set, and an invalidate drops the dirty lines.
+        unsafe {
+            cache
+                .cache_sync_ctrl()
+                .write_with_zero(|w| w.cache_writeback_ena().set_bit())
+        };
+        while cache
+            .cache_sync_ctrl()
+            .read()
+            .cache_sync_done()
+            .bit_is_clear()
+        {}
     }
 }
 

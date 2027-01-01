@@ -26,13 +26,17 @@ pub async fn run(spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(config);
 
     crate::remote_log::init();
-    let mut flash = esp_storage::FlashStorage::new(peripherals.FLASH);
+    let mut flash = esp_hal::flash::Flash::new(peripherals.FLASH, Default::default())
+        .expect("the bootloader identified the flash chip");
     crate::crash::boot(&mut flash);
     log::info!("P4 display firmware starting");
 
     // Keep small working allocations in SRAM while leaving enough main-stack
     // headroom for the ESP-Hosted protobuf encoder/decoder call chain.
-    esp_alloc::heap_allocator!(size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 32 * 1024);
+    // RAM that the bootloader no longer needs. The region is 60 KiB, but leave its
+    // end alone: the ROM's stacks are there, and core 1 starts in ROM later on.
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 48 * 1024);
 
     // The 720x1280 RGB565 framebuffer must live in PSRAM and be 64-byte aligned
     // for the MIPI-DSI VDMA engine.
@@ -50,7 +54,7 @@ pub async fn run(spawner: Spawner) -> ! {
     log::info!("Hello from the ESP32-P4-WIFI6-DEV-KIT!");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     // The Wi-Fi coprocessor is wired to SDMMC slot 1 on this board.
     static SD_HOST: StaticCell<esp_hal::sdmmc::SdHostController<'static>> = StaticCell::new();
@@ -167,7 +171,6 @@ pub async fn run(spawner: Spawner) -> ! {
     let vdma = peripherals.VDMA_CH0;
     esp_rtos::start_second_core(
         peripherals.CPU_CTRL,
-        peripherals.FROM_CPU_INTR1,
         DISPLAY_STACK.take(),
         move || {
             DISPLAY_EXECUTOR

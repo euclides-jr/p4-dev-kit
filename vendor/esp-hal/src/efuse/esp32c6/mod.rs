@@ -10,8 +10,6 @@ pub use fields::*;
 pub enum AdcCalibUnit {
     /// Selects efuse calibration data for ADC1.
     ADC1,
-    /// Selects efuse calibration data for ADC2.
-    ADC2,
 }
 
 /// Returns whether SPI boot encryption is enabled.
@@ -41,16 +39,13 @@ pub fn block_version() -> (u8, u8) {
     )
 }
 
-/// Returns a signed value from the raw data from eFuse.
+/// Returns the factory temperature offset to subtract, in tenths of a degree Celsius.
 ///
-/// `sign_bit` is the index of the sign bit, starting from 0.
-fn get_signed_val(data: u32, sign_bit: u32) -> i32 {
-    let sign_mask = 1u32 << sign_bit;
-    if data & sign_mask != 0 {
-        -((data & !sign_mask) as i32)
-    } else {
-        data as i32
-    }
+/// See <https://github.com/espressif/esp-idf/blob/d445e947156f276dfe0db5804e4edf6ae90fe6fb/components/esp_hal_ana_conv/esp32c6/include/hal/temperature_sensor_ll.h#L281-L286>.
+#[instability::unstable]
+pub fn temperature_sensor_calibration() -> Option<i16> {
+    let value = super::read_field_le::<u16>(TEMP_CALIB);
+    Some(super::sign_magnitude(u32::from(value), 8) as i16)
 }
 
 /// Returns the version of RTC calibration block.
@@ -109,21 +104,21 @@ pub fn rtc_calib_get_chan_compens(
         _ => ADC1_INIT_CODE_ATTEN0_CH6,
     });
 
-    Some(get_signed_val(chan_diff, 3) * (4 - atten as i32))
+    Some(super::sign_magnitude(chan_diff, 3) * (4 - atten as i32))
 }
 
 /// Returns the ADC reference point voltage for specified attenuation in millivolts.
 ///
 /// See <https://github.com/espressif/esp-idf/blob/027613140/components/efuse/esp32c6/esp_efuse_rtc_calib.c#L98>
 #[instability::unstable]
-pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> u16 {
+pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16> {
     let version = rtc_calib_version();
     let input_vout_mv = match version {
         2 => [750, 1000, 1500, 2800],
         _ => [400, 550, 750, 1370],
     };
 
-    input_vout_mv[atten as usize]
+    Some(input_vout_mv[atten as usize])
 }
 
 /// Returns the ADC reference point digital code for specified attenuation.
@@ -153,7 +148,7 @@ pub fn rtc_calib_cal_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16
         2850
     };
 
-    Some((chk_offset + get_signed_val(cal_vol as u32, 9)) as u16)
+    Some((chk_offset + super::sign_magnitude(cal_vol as u32, 9)) as u16)
 }
 
 /// Returns the major hardware revision.

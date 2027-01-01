@@ -1,148 +1,25 @@
-use bitfield::Bit;
-
 use super::Info;
 use crate::i2s::master::{
+    Alignment,
     BitOrder,
     Config,
     ConfigError,
     Endianness,
     Polarity,
     UnitConfig,
-    private::I2sClockDividers,
 };
 
 impl Info {
-    #[cfg(not(any(i2s_clock_configured_by_pcr, i2s_clock_configured_by_hp_sys_clkrst)))]
-    pub(crate) fn set_tx_clock(&self, clock_settings: I2sClockDividers) {
-        let clkm_div = clock_settings.mclk_dividers();
-
-        self.regs().tx_clkm_div_conf().modify(|_, w| unsafe {
-            w.tx_clkm_div_x().bits(clkm_div.x as u16);
-            w.tx_clkm_div_y().bits(clkm_div.y as u16);
-            w.tx_clkm_div_yn1().bit(clkm_div.yn1);
-            w.tx_clkm_div_z().bits(clkm_div.z as u16)
-        });
-
-        self.regs().tx_clkm_conf().modify(|_, w| unsafe {
-            w.clk_en().set_bit();
-            w.tx_clk_active().set_bit();
-            // for now fixed at 160MHz
-            w.tx_clk_sel().bits(property!("i2s.default_clock_source"));
-            w.tx_clkm_div_num().bits(clock_settings.mclk_divider as u8)
-        });
-
-        self.regs().tx_conf1().modify(|_, w| unsafe {
-            w.tx_bck_div_num()
-                .bits((clock_settings.bclk_divider - 1) as u8)
-        });
+    pub(crate) fn set_tx_bclk(&self, bclk_divider: u32) {
+        self.regs()
+            .tx_conf1()
+            .modify(|_, w| unsafe { w.tx_bck_div_num().bits((bclk_divider - 1) as u8) });
     }
 
-    #[cfg(not(any(i2s_clock_configured_by_pcr, i2s_clock_configured_by_hp_sys_clkrst)))]
-    pub(crate) fn set_rx_clock(&self, clock_settings: I2sClockDividers) {
-        let clkm_div = clock_settings.mclk_dividers();
-
-        self.regs().rx_clkm_div_conf().modify(|_, w| unsafe {
-            w.rx_clkm_div_x().bits(clkm_div.x as u16);
-            w.rx_clkm_div_y().bits(clkm_div.y as u16);
-            w.rx_clkm_div_yn1().bit(clkm_div.yn1);
-            w.rx_clkm_div_z().bits(clkm_div.z as u16)
-        });
-
-        self.regs().rx_clkm_conf().modify(|_, w| unsafe {
-            w.rx_clk_active().set_bit();
-            // for now fixed at 160MHz
-            w.rx_clk_sel().bits(property!("i2s.default_clock_source"));
-            w.rx_clkm_div_num().bits(clock_settings.mclk_divider as u8);
-            w.mclk_sel().bit(true)
-        });
-
-        self.regs().rx_conf1().modify(|_, w| unsafe {
-            w.rx_bck_div_num()
-                .bits((clock_settings.bclk_divider - 1) as u8)
-        });
-    }
-
-    #[cfg(i2s_clock_configured_by_pcr)]
-    pub(crate) fn set_tx_clock(&self, clock_settings: I2sClockDividers) {
-        // I2S clocks are configured via PCR
-        use crate::peripherals::PCR;
-
-        let clkm_div = clock_settings.mclk_dividers();
-        let pcr = PCR::regs();
-
-        // Pulse a temporary divider before applying the target coefficients to avoid
-        // a hardware glitch where the clock divider applies twice on PCR chips.
-        pcr.i2s_tx_clkm_conf()
-            .modify(|_, w| unsafe { w.i2s_tx_clkm_div_num().bits(2) });
-        pcr.i2s_tx_clkm_div_conf().modify(|_, w| unsafe {
-            w.i2s_tx_clkm_div_yn1().clear_bit();
-            w.i2s_tx_clkm_div_y().bits(1);
-            w.i2s_tx_clkm_div_z().bits(0);
-            w.i2s_tx_clkm_div_x().bits(0)
-        });
-
-        pcr.i2s_tx_clkm_div_conf().modify(|_, w| unsafe {
-            w.i2s_tx_clkm_div_x().bits(clkm_div.x as u16);
-            w.i2s_tx_clkm_div_y().bits(clkm_div.y as u16);
-            w.i2s_tx_clkm_div_yn1().bit(clkm_div.yn1);
-            w.i2s_tx_clkm_div_z().bits(clkm_div.z as u16)
-        });
-
-        pcr.i2s_tx_clkm_conf().modify(|_, w| unsafe {
-            w.i2s_tx_clkm_en().set_bit();
-            // for now fixed at 160MHz for C6 and 96MHz for H2
-            w.i2s_tx_clkm_sel()
-                .bits(property!("i2s.default_clock_source"));
-            w.i2s_tx_clkm_div_num()
-                .bits(clock_settings.mclk_divider as u8)
-        });
-
-        self.regs().tx_conf1().modify(|_, w| unsafe {
-            w.tx_bck_div_num()
-                .bits((clock_settings.bclk_divider - 1) as u8)
-        });
-    }
-
-    #[cfg(i2s_clock_configured_by_pcr)]
-    pub(crate) fn set_rx_clock(&self, clock_settings: I2sClockDividers) {
-        // I2S clocks are configured via PCR
-        use crate::peripherals::PCR;
-
-        let clkm_div = clock_settings.mclk_dividers();
-        let pcr = PCR::regs();
-
-        // Pulse a temporary divider before applying the target coefficients to avoid
-        // a hardware glitch where the clock divider applies twice on PCR chips.
-        pcr.i2s_rx_clkm_conf()
-            .modify(|_, w| unsafe { w.i2s_rx_clkm_div_num().bits(2) });
-        pcr.i2s_rx_clkm_div_conf().modify(|_, w| unsafe {
-            w.i2s_rx_clkm_div_yn1().clear_bit();
-            w.i2s_rx_clkm_div_y().bits(1);
-            w.i2s_rx_clkm_div_z().bits(0);
-            w.i2s_rx_clkm_div_x().bits(0)
-        });
-
-        pcr.i2s_rx_clkm_div_conf().modify(|_, w| unsafe {
-            w.i2s_rx_clkm_div_x().bits(clkm_div.x as u16);
-            w.i2s_rx_clkm_div_y().bits(clkm_div.y as u16);
-            w.i2s_rx_clkm_div_yn1().bit(clkm_div.yn1);
-            w.i2s_rx_clkm_div_z().bits(clkm_div.z as u16)
-        });
-
-        pcr.i2s_rx_clkm_conf().modify(|_, w| unsafe {
-            w.i2s_rx_clkm_en().set_bit();
-            // for now fixed at 160MHz for C6 and 96MHz for H2
-            w.i2s_rx_clkm_sel()
-                .bits(property!("i2s.default_clock_source"));
-            w.i2s_rx_clkm_div_num()
-                .bits(clock_settings.mclk_divider as u8);
-            w.i2s_mclk_sel().bit(true)
-        });
-
-        self.regs().rx_conf1().modify(|_, w| unsafe {
-            w.rx_bck_div_num()
-                .bits((clock_settings.bclk_divider - 1) as u8)
-        });
+    pub(crate) fn set_rx_bclk(&self, bclk_divider: u32) {
+        self.regs()
+            .rx_conf1()
+            .modify(|_, w| unsafe { w.rx_bck_div_num().bits((bclk_divider - 1) as u8) });
     }
 
     pub(crate) fn update_tx(&self) {
@@ -166,6 +43,7 @@ impl Info {
             Config::Tdm(c) => {
                 self.configure_tx(&c.tx_config)?;
                 self.configure_rx(&c.rx_config)?;
+                self.configure_mclk_pad(c.mclk_out);
 
                 self.regs()
                     .tx_conf()
@@ -185,15 +63,17 @@ impl Info {
 
     pub(crate) fn configure_tx(&self, config: &UnitConfig) -> Result<(), ConfigError> {
         let ws_width = config.calculate_ws_width()?;
-        self.set_tx_clock(config.calculate_clock());
+        let clocks = config.calculate_clock();
+        self.configure_tx_mclk(config.clock_source, &clocks);
+        self.set_tx_bclk(clocks.bclk_divider);
 
         self.regs().tx_conf1().modify(|_, w| unsafe {
             w.tx_msb_shift().bit(config.msb_shift);
             #[allow(clippy::useless_conversion)]
             w.tx_tdm_ws_width().bits((ws_width - 1).try_into().unwrap());
-            w.tx_bits_mod().bits(config.data_format.data_bits() - 1);
+            w.tx_bits_mod().bits(config.data_format.channel_bits() - 1);
             w.tx_tdm_chan_bits()
-                .bits(config.data_format.channel_bits() - 1);
+                .bits(config.data_format.data_bits() - 1);
             w.tx_half_sample_bits()
                 .bits((config.data_format.data_bits() * config.channels.count) / 2 - 1)
         });
@@ -211,27 +91,28 @@ impl Info {
             w.tx_bit_order().bit(config.bit_order == BitOrder::LsbFirst);
             w.tx_ws_idle_pol()
                 .bit(config.ws_polarity == Polarity::ActiveHigh);
-            w.tx_chan_mod().bits(0)
+            w.tx_chan_mod().bits(0);
+            w.tx_left_align().bit(config.alignment() == Alignment::Left)
         });
 
         self.regs().tx_tdm_ctrl().modify(|_, w| unsafe {
             w.tx_tdm_tot_chan_num().bits(config.channels.count - 1);
-            w.tx_tdm_chan0_en().bit(config.channels.mask.bit(0));
-            w.tx_tdm_chan1_en().bit(config.channels.mask.bit(1));
-            w.tx_tdm_chan2_en().bit(config.channels.mask.bit(2));
-            w.tx_tdm_chan3_en().bit(config.channels.mask.bit(3));
-            w.tx_tdm_chan4_en().bit(config.channels.mask.bit(4));
-            w.tx_tdm_chan5_en().bit(config.channels.mask.bit(5));
-            w.tx_tdm_chan6_en().bit(config.channels.mask.bit(6));
-            w.tx_tdm_chan7_en().bit(config.channels.mask.bit(7));
-            w.tx_tdm_chan8_en().bit(config.channels.mask.bit(8));
-            w.tx_tdm_chan9_en().bit(config.channels.mask.bit(9));
-            w.tx_tdm_chan10_en().bit(config.channels.mask.bit(10));
-            w.tx_tdm_chan11_en().bit(config.channels.mask.bit(11));
-            w.tx_tdm_chan12_en().bit(config.channels.mask.bit(12));
-            w.tx_tdm_chan13_en().bit(config.channels.mask.bit(13));
-            w.tx_tdm_chan14_en().bit(config.channels.mask.bit(14));
-            w.tx_tdm_chan15_en().bit(config.channels.mask.bit(15));
+            w.tx_tdm_chan0_en().bit(config.channels.is_enabled(0));
+            w.tx_tdm_chan1_en().bit(config.channels.is_enabled(1));
+            w.tx_tdm_chan2_en().bit(config.channels.is_enabled(2));
+            w.tx_tdm_chan3_en().bit(config.channels.is_enabled(3));
+            w.tx_tdm_chan4_en().bit(config.channels.is_enabled(4));
+            w.tx_tdm_chan5_en().bit(config.channels.is_enabled(5));
+            w.tx_tdm_chan6_en().bit(config.channels.is_enabled(6));
+            w.tx_tdm_chan7_en().bit(config.channels.is_enabled(7));
+            w.tx_tdm_chan8_en().bit(config.channels.is_enabled(8));
+            w.tx_tdm_chan9_en().bit(config.channels.is_enabled(9));
+            w.tx_tdm_chan10_en().bit(config.channels.is_enabled(10));
+            w.tx_tdm_chan11_en().bit(config.channels.is_enabled(11));
+            w.tx_tdm_chan12_en().bit(config.channels.is_enabled(12));
+            w.tx_tdm_chan13_en().bit(config.channels.is_enabled(13));
+            w.tx_tdm_chan14_en().bit(config.channels.is_enabled(14));
+            w.tx_tdm_chan15_en().bit(config.channels.is_enabled(15));
             w.tx_tdm_skip_msk_en().clear_bit()
         });
 
@@ -244,15 +125,17 @@ impl Info {
 
     pub(crate) fn configure_rx(&self, config: &UnitConfig) -> Result<(), ConfigError> {
         let ws_width = config.calculate_ws_width()?;
-        self.set_rx_clock(config.calculate_clock());
+        let clocks = config.calculate_clock();
+        self.configure_rx_mclk(config.clock_source, &clocks);
+        self.set_rx_bclk(clocks.bclk_divider);
 
         self.regs().rx_conf1().modify(|_, w| unsafe {
             w.rx_msb_shift().bit(config.msb_shift);
             #[allow(clippy::useless_conversion)]
             w.rx_tdm_ws_width().bits((ws_width - 1).try_into().unwrap());
-            w.rx_bits_mod().bits(config.data_format.data_bits() - 1);
+            w.rx_bits_mod().bits(config.data_format.channel_bits() - 1);
             w.rx_tdm_chan_bits()
-                .bits(config.data_format.channel_bits() - 1);
+                .bits(config.data_format.data_bits() - 1);
             w.rx_half_sample_bits()
                 .bits((config.data_format.data_bits() * config.channels.count) / 2 - 1)
         });
@@ -268,27 +151,28 @@ impl Info {
                 .bit(config.endianness == Endianness::BigEndian);
             w.rx_bit_order().bit(config.bit_order == BitOrder::LsbFirst);
             w.rx_ws_idle_pol()
-                .bit(config.ws_polarity == Polarity::ActiveHigh)
+                .bit(config.ws_polarity == Polarity::ActiveHigh);
+            w.rx_left_align().bit(config.alignment() == Alignment::Left)
         });
 
         self.regs().rx_tdm_ctrl().modify(|_, w| unsafe {
             w.rx_tdm_tot_chan_num().bits(config.channels.count - 1);
-            w.rx_tdm_pdm_chan0_en().bit(config.channels.mask.bit(0));
-            w.rx_tdm_pdm_chan1_en().bit(config.channels.mask.bit(1));
-            w.rx_tdm_pdm_chan2_en().bit(config.channels.mask.bit(2));
-            w.rx_tdm_pdm_chan3_en().bit(config.channels.mask.bit(3));
-            w.rx_tdm_pdm_chan4_en().bit(config.channels.mask.bit(4));
-            w.rx_tdm_pdm_chan5_en().bit(config.channels.mask.bit(5));
-            w.rx_tdm_pdm_chan6_en().bit(config.channels.mask.bit(6));
-            w.rx_tdm_pdm_chan7_en().bit(config.channels.mask.bit(7));
-            w.rx_tdm_chan8_en().bit(config.channels.mask.bit(8));
-            w.rx_tdm_chan9_en().bit(config.channels.mask.bit(9));
-            w.rx_tdm_chan10_en().bit(config.channels.mask.bit(10));
-            w.rx_tdm_chan11_en().bit(config.channels.mask.bit(11));
-            w.rx_tdm_chan12_en().bit(config.channels.mask.bit(12));
-            w.rx_tdm_chan13_en().bit(config.channels.mask.bit(13));
-            w.rx_tdm_chan14_en().bit(config.channels.mask.bit(14));
-            w.rx_tdm_chan15_en().bit(config.channels.mask.bit(15))
+            w.rx_tdm_pdm_chan0_en().bit(config.channels.is_enabled(0));
+            w.rx_tdm_pdm_chan1_en().bit(config.channels.is_enabled(1));
+            w.rx_tdm_pdm_chan2_en().bit(config.channels.is_enabled(2));
+            w.rx_tdm_pdm_chan3_en().bit(config.channels.is_enabled(3));
+            w.rx_tdm_pdm_chan4_en().bit(config.channels.is_enabled(4));
+            w.rx_tdm_pdm_chan5_en().bit(config.channels.is_enabled(5));
+            w.rx_tdm_pdm_chan6_en().bit(config.channels.is_enabled(6));
+            w.rx_tdm_pdm_chan7_en().bit(config.channels.is_enabled(7));
+            w.rx_tdm_chan8_en().bit(config.channels.is_enabled(8));
+            w.rx_tdm_chan9_en().bit(config.channels.is_enabled(9));
+            w.rx_tdm_chan10_en().bit(config.channels.is_enabled(10));
+            w.rx_tdm_chan11_en().bit(config.channels.is_enabled(11));
+            w.rx_tdm_chan12_en().bit(config.channels.is_enabled(12));
+            w.rx_tdm_chan13_en().bit(config.channels.is_enabled(13));
+            w.rx_tdm_chan14_en().bit(config.channels.is_enabled(14));
+            w.rx_tdm_chan15_en().bit(config.channels.is_enabled(15))
         });
 
         Ok(())

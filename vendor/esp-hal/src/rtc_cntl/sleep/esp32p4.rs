@@ -1,23 +1,27 @@
-//! Light- and deep-sleep support for the ESP32-P4 (chip revision v3.x / eco5).
-//!
-//! v1 scope: timer wakeup only, single core. Ported from the ESP32-C6 PMU sleep
-//! driver and adapted to the P4 PMU (DCDC, no wireless modem, no regdma
-//! retention) using the esp-idf `pmu_sleep.c` / `pmu_param.h` references.
+//! Light- and deep-sleep support for the ESP32-P4.
 
-use core::{
-    ops::Not,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::ops::Not;
 
 use crate::{
-    peripherals::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU, USB_DEVICE},
-    private::DropGuard,
+    peripherals::{HP_SYS_CLKRST, LP_AON_CLKRST, LP_SYS, MEMSPI2, PMU, USB_DEVICE},
+    psram,
     rtc_cntl::{
         Rtc,
         rtc::{HpAnalog, HpSysCntlReg, HpSysPower, LpAnalog, LpSysPower},
-        sleep::{SleepKind, pmu_common::SleepTimeConfig},
+        sleep::{
+            SleepKind,
+            pmu_common::{
+                SleepTimeConfig,
+                request_sleep,
+                wait_for_efuse_idle,
+                writeback_data_cache,
+            },
+        },
     },
-    soc::clocks::{self, ClockTree, CpuRootClkConfig},
+    soc::{
+        clocks::{self, ClockTree},
+        regi2c,
+    },
 };
 
 // ----------------------------------------------------------------------------
@@ -32,8 +36,11 @@ use crate::{
 // support keeping USJ alive across light sleep, so this is unconditional.
 // ----------------------------------------------------------------------------
 
-static USJ_CLOCK_WAS_ENABLED: AtomicBool = AtomicBool::new(false);
-static USJ_PAD_WAS_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The USJ state that light sleep changes.
+struct UsjPadBackup {
+    clock_was_enabled: bool,
+    conf0: u32,
+}
 
 fn usj_module_is_enabled() -> bool {
     let clkrst = HP_SYS_CLKRST::regs();
@@ -74,38 +81,42 @@ fn usj_set_pad_enable(enable: bool) {
         .modify(|_, w| w.usb_pad_enable().bit(enable));
 }
 
-fn usj_pad_is_enabled() -> bool {
-    USB_DEVICE::regs()
-        .conf0()
-        .read()
-        .usb_pad_enable()
-        .bit_is_set()
-}
-
 /// Backup and disable the USJ pad on light-sleep entry. esp-idf
 /// `sleep_console_usj_pad_backup_and_disable`.
-fn usj_pad_backup_and_disable() {
-    let clock_enabled = usj_module_is_enabled();
-    let pad_enabled = if clock_enabled {
-        usj_pad_is_enabled()
-    } else {
+fn usj_pad_backup_and_disable() -> UsjPadBackup {
+    let clock_was_enabled = usj_module_is_enabled();
+    if !clock_was_enabled {
         // Bring the register block up so we can touch the pad enable.
         usj_enable_bus_clock(true);
         usj_reset_register();
-        false
-    };
+        // The register reset enables the pad, but the pad was off before the sleep.
+        usj_set_pad_enable(false);
+    }
+    // Clearing `usb_pad_enable` alone keeps the D+ pull-up, so the host never sees a
+    // disconnect and USJ stops responding after the sleep.
+    let conf0 = USB_DEVICE::regs().conf0();
+    let saved_conf0 = conf0.read().bits();
+    conf0.modify(|_, w| {
+        w.pad_pull_override().set_bit();
+        w.dp_pullup().clear_bit();
+        w.dm_pullup().clear_bit()
+    });
     usj_set_pad_enable(false);
     usj_enable_bus_clock(false);
 
-    USJ_CLOCK_WAS_ENABLED.store(clock_enabled, Ordering::Relaxed);
-    USJ_PAD_WAS_ENABLED.store(pad_enabled, Ordering::Relaxed);
+    UsjPadBackup {
+        clock_was_enabled,
+        conf0: saved_conf0,
+    }
 }
 
 /// Restores the USJ pad on wake. esp-idf `sleep_console_usj_pad_restore`.
-fn usj_pad_restore() {
+fn usj_pad_restore(backup: UsjPadBackup) {
     usj_enable_bus_clock(true);
-    usj_set_pad_enable(USJ_PAD_WAS_ENABLED.load(Ordering::Relaxed));
-    if !USJ_CLOCK_WAS_ENABLED.load(Ordering::Relaxed) {
+    USB_DEVICE::regs()
+        .conf0()
+        .write(|w| unsafe { w.bits(backup.conf0) });
+    if !backup.clock_was_enabled {
         usj_enable_bus_clock(false);
     }
 }
@@ -340,6 +351,7 @@ impl AnalogSleepConfig {
                 cfg.bias.set_pd_cur(true); // PMU_PD_CUR_SLEEP_DEFAULT
                 cfg.bias.set_bias_sleep(true); // PMU_BIASSLP_SLEEP_DEFAULT
                 cfg.regulator0.set_xpd(false); // PMU_HP_XPD_LIGHTSLEEP (use DCDC)
+                cfg.regulator0.set_xpd_0p1a(!pd_flags.pd_vddsdio());
                 cfg.bias.set_dbg_atten(0); // PMU_DBG_ATTEN_LIGHTSLEEP_DEFAULT
                 cfg.regulator0.set_dbias(1); // PMU_HP_DBIAS_LIGHTSLEEP_0V6
                 cfg
@@ -396,6 +408,8 @@ impl AnalogSleepConfig {
                 .bit(self.hp_sys.regulator0.slp_logic_xpd());
             w.hp_sleep_hp_regulator_xpd()
                 .bit(self.hp_sys.regulator0.xpd());
+            w.hp_sleep_hp_regulator_slp_mem_dbias()
+                .bits(self.hp_sys.regulator0.slp_mem_dbias());
             w.hp_sleep_hp_regulator_slp_logic_dbias()
                 .bits(self.hp_sys.regulator0.slp_logic_dbias());
             w.hp_sleep_hp_regulator_dbias()
@@ -784,7 +798,10 @@ bitfield::bitfield! {
     /// Controls the power-down status of the high-performance peripheral domain.
     pub u32, pd_hp_periph, set_pd_hp_periph: 3;
     /// Controls the power-down status of the CPU power domain.
-    pub u32, pd_cpu      , set_pd_cpu      : 4;
+    ///
+    /// Crate-private, because a light sleep needs CPU retention to power this domain down. A
+    /// power-down without retention loses the CPU state.
+    pub(crate) u32, pd_cpu, set_pd_cpu: 4;
     /// Controls the power-down status of the high-performance always-on domain.
     pub u32, pd_hp_aon   , set_pd_hp_aon   : 5;
     /// Controls the power-down status of memory group 0.
@@ -870,14 +887,15 @@ impl RtcSleepConfig {
         self.deep_slp()
     }
 
-    pub(crate) fn set_sleep_kind(&mut self, kind: SleepKind) {
-        self.deep = kind == SleepKind::Deep;
-    }
-
     pub(crate) fn base_settings(_rtc: &Rtc<'_>) {}
 
-    /// Finalize power-down flags, apply configuration based on the flags.
-    pub(crate) fn apply(&mut self) {
+    /// Selects the kind of the sleep, and what the sleep powers down.
+    ///
+    /// Sleep entry calls this before the hooks of the wakeup sources, so that a source can keep
+    /// powered what it needs.
+    pub(crate) fn set_sleep_kind(&mut self, kind: SleepKind) {
+        self.deep = kind == SleepKind::Deep;
+
         let lp_slow_uses_xtal32k = cfg_select! {
             use_xtal32k => ClockTree::with(|clocks| {
                 matches!(
@@ -913,26 +931,27 @@ impl RtcSleepConfig {
         }
     }
 
-    /// Configures the wakeup options and requests the sleep.
+    /// Configures the wakeup and reject sources of the sleep.
     ///
-    /// The caller waits for the result of the request. The return value is a guard that restores
-    /// what sleep entry changed for the sleep only, so the caller keeps it until the sleep ends.
+    /// [`Self::enter_sleep`] requests the sleep after this call. The caller calls
+    /// [`SavedState::restore`] on the return value after [`Self::finish_sleep`].
     #[crate::ram]
-    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) -> impl Sized {
-        // Switch the CPU root clock to XTAL for the duration of sleep.
-        let restore_clock_config = ClockTree::with(|clocks| {
-            let old_cpu_root_clk = clocks.cpu_root_clk();
+    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) -> SavedState {
+        // PSRAM must slow down before the CPU moves to XTAL_CLK, because a PSRAM clock above the
+        // CPU clock lets writes overflow the MSPI FIFO. [`SavedState::restore`] restores the PSRAM
+        // speed after the CPU moves back.
+        // See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/sleep_modes.c#L1036-L1043>
+        // and <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/sleep_modes.c#L1195>.
+        let psram_slowed = !self.deep;
+        if psram_slowed {
+            crate::psram::low_speed::enter();
+        }
 
-            clocks::configure_cpu_root_clk(clocks, CpuRootClkConfig::Xtal);
-
-            // Restore the old clock settings when we return
-            DropGuard::new((), move |_| {
-                ClockTree::with(|clocks| {
-                    if let Some(old) = old_cpu_root_clk {
-                        clocks::configure_cpu_root_clk(clocks, old);
-                    }
-                });
-            })
+        let mpll_mhz = ClockTree::with(|clocks| {
+            clocks::switch_cpu_clock_to_xtal(clocks);
+            // The sleep steps run with the caches suspended and cannot read the clock tree. The
+            // clock tree does not change while the chip sleeps.
+            clocks::requested_mpll_mhz(clocks)
         });
 
         let power = PowerSleepConfig::defaults(self.pd_flags);
@@ -967,20 +986,11 @@ impl RtcSleepConfig {
         // ESP32-P4 rev 3.0 (ECO5) "MSPI crash after power up" deep-sleep
         // erratum: redirect the wake reset vector to a stub in LP RAM that
         // recovers MSPI before the first flash fetch (esp-idf pmu_sleep.c).
-        let mspi_workaround = self.deep && is_rev3_mspi_workaround_needed();
-        if mspi_workaround {
+        let boot_from_lp_ram = self.deep && is_rev3_mspi_workaround_needed();
+        if boot_from_lp_ram {
             install_mspi_workaround_stub();
             set_boot_from_lp_ram(true);
         }
-
-        // The wake stub itself restores the vector on a real wake, so this guard runs only if the
-        // hardware rejects the sleep. It points the vector back at the HP ROM, so that a later
-        // reset boots normally.
-        let restore_boot_vector = DropGuard::new((), move |_| {
-            if mspi_workaround {
-                set_boot_from_lp_ram(false);
-            }
-        });
 
         // like esp-idf pmu_sleep_start()
 
@@ -1026,11 +1036,9 @@ impl RtcSleepConfig {
         }
 
         // Light sleep keeps the HP domain (and thus the USJ PHY) powered, so
-        // de-enumerate USB-Serial-JTAG cleanly before sleeping and restore it
-        // in `finish_sleep`. Deep sleep powers the PHY off on its own.
-        if !self.deep {
-            usj_pad_backup_and_disable();
-        }
+        // de-enumerate USB-Serial-JTAG cleanly before sleeping. Deep sleep powers
+        // the PHY off on its own.
+        let usj = (!self.deep).then(usj_pad_backup_and_disable);
 
         // The PMU FSM switches the pads to their sleep setting and holds IOs
         // at the same stage; trigger the pad sleep selection first so the IOs
@@ -1044,30 +1052,178 @@ impl RtcSleepConfig {
 
         // Start entry into sleep mode.
 
-        PMU::regs()
-            .slp_wakeup_cntl0()
-            .write(|w| w.sleep_req().bit(true));
+        SavedState {
+            usj,
+            psram_slowed,
+            boot_from_lp_ram,
+            // A deep sleep loses PSRAM, and the pad hold would outlast it.
+            psram_clk_src: (!self.deep && psram::in_use()).then(|| {
+                HP_SYS_CLKRST::regs()
+                    .peri_clk_ctrl00()
+                    .read()
+                    .psram_clk_src_sel()
+                    .bits()
+            }),
+            mpll_mhz: if self.deep { None } else { mpll_mhz },
+        }
+    }
 
-        (restore_clock_config, restore_boot_vector)
+    /// Requests the sleep.
+    ///
+    /// The caller waits for the result of the request.
+    #[inline(always)]
+    pub(crate) fn enter_sleep(&self, saved: &SavedState) -> bool {
+        if self.deep {
+            request_sleep()
+        } else {
+            pmu_sleep_start(saved)
+        }
     }
 
     /// Cleans up after sleep.
     #[crate::ram]
     pub(crate) fn finish_sleep(&self) {
-        // like esp-idf pmu_sleep_finish(): switch the pad configuration back from
-        // the sleep state to the active state. In deep sleep we never get here.
+        // A rejected deep sleep ran the DCDC -> LDO handover, and the hardware wake that turns
+        // the DCDC back on did not run. Switch back to the DCDC, as the bootloader leaves it.
+        if self.deep {
+            const DCDC_STARTUP_TIME_US: u32 = 950;
+            const HP_CALI_ACTIVE_DCM_VSET: u8 = 27;
 
+            PMU::regs().power_dcdc_switch().modify(|_, w| {
+                w.force_dcdc_switch_pu().clear_bit();
+                w.force_dcdc_switch_pd().clear_bit()
+            });
+            PMU::regs().dcm_ctrl().modify(|_, w| {
+                w.dcdc_done_force().clear_bit();
+                w.dcdc_on_req().set_bit()
+            });
+            PMU::regs()
+                .hp_active_bias()
+                .modify(|_, w| unsafe { w.hp_active_dcm_vset().bits(HP_CALI_ACTIVE_DCM_VSET) });
+
+            crate::rom::ets_delay_us(DCDC_STARTUP_TIME_US);
+
+            PMU::regs()
+                .hp_active_hp_regulator0()
+                .modify(|_, w| w.hp_active_hp_regulator_xpd().clear_bit());
+        }
+
+        // Switch the pad configuration back from the sleep state to the active state.
         PMU::regs()
             .imm_pad_hold_all()
             .write(|w| w.tie_low_pad_slp_sel().set_bit());
 
+        super::pmu_common::wait_for_efuse_idle();
+
         // The post-wake hook of the GPIO driver releases the pads that the sleep armed. Only that
         // driver knows which pads it prepared.
+    }
+}
 
-        // Re-enumerate USB-Serial-JTAG (only disabled for light sleep; in deep
-        // sleep we never reach here).
-        if !self.deep {
-            usj_pad_restore();
+/// The state that [`RtcSleepConfig::start_sleep`] changes for the length of the sleep.
+#[must_use]
+pub(crate) struct SavedState {
+    usj: Option<UsjPadBackup>,
+    psram_slowed: bool,
+    boot_from_lp_ram: bool,
+    psram_clk_src: Option<u8>,
+    mpll_mhz: Option<u32>,
+}
+
+impl SavedState {
+    /// Restores the state. Runs after a wakeup and after a rejected sleep.
+    pub(crate) fn restore(self) {
+        if let Some(usj) = self.usj {
+            usj_pad_restore(usj);
         }
+        ClockTree::with(clocks::restore_cpu_clock);
+        if self.psram_slowed {
+            crate::psram::low_speed::exit();
+        }
+        // The wake stub restores the vector on a real wake, so this runs only after a rejected
+        // sleep. A later reset must boot from the HP ROM.
+        if self.boot_from_lp_ram {
+            set_boot_from_lp_ram(false);
+        }
+    }
+}
+
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hal_mspi/esp32p4/include/hal/mspi_ll.h#L805-L822>.
+#[inline(always)]
+fn hold_psram_pins(hold: bool) {
+    // Bits 6–25 hold the PSRAM pins. Bits 0–5 hold the flash pins.
+    const PSRAM_PADS: u32 = 0x03ff_ffc0;
+    LP_SYS::regs()
+        .ded_pad_rtc_hold_ctrl()
+        .modify(|r, w| unsafe {
+            let bits = r.ded_pad_rtc_hold_ctrl().bits();
+            w.ded_pad_rtc_hold_ctrl().bits(if hold {
+                bits | PSRAM_PADS
+            } else {
+                bits & !PSRAM_PADS
+            })
+        });
+}
+
+/// MSPI2 and MSPI3 share these fields. Source 0 is XTAL_CLK.
+///
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hal_mspi/esp32p4/include/hal/psram_ctrlr_ll.h#L378-L446>.
+#[inline(always)]
+fn set_psram_clock(source: u8, enable: bool) {
+    let clkrst = HP_SYS_CLKRST::regs();
+    clkrst.peri_clk_ctrl00().modify(|_, w| unsafe {
+        w.psram_clk_src_sel().bits(source);
+        w.psram_core_clk_en().bit(enable);
+        w.psram_pll_clk_en().bit(enable)
+    });
+    clkrst
+        .soc_clk_ctrl0()
+        .modify(|_, w| w.psram_sys_clk_en().bit(enable));
+}
+
+/// Returns `true` if the hardware rejects the request. A wake from a CPU power-down does not
+/// return here. The retention code calls [`pmu_sleep_finish`] instead.
+///
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/port/esp32p4/pmu_sleep.c#L393-L478>.
+#[crate::ram(unstable(checked))]
+pub(crate) fn pmu_sleep_start(saved: &SavedState) -> bool {
+    if saved.psram_clk_src.is_some() {
+        // A transfer that the sleep cuts leaves the PSRAM controller out of step, and later writes
+        // land at the wrong address.
+        writeback_data_cache();
+        // Bits 26–31 are the six FIFO-empty bits.
+        const ALL_TRANSACTION_DONE: u32 = 0xfc00_0000;
+        while MEMSPI2::regs().smem_axi_addr_ctrl().read().bits() != ALL_TRANSACTION_DONE {}
+        hold_psram_pins(true);
+        // No REGDMA backup restores the PSRAM controller clocks, so the sleep must gate the clocks.
+        set_psram_clock(0, false);
+    }
+    if saved.mpll_mhz.is_some() {
+        clocks::set_mpll_power(false);
+    }
+
+    let rejected = request_sleep();
+    pmu_sleep_finish(saved);
+    rejected
+}
+
+/// Undoes [`pmu_sleep_start`] after the sleep.
+///
+/// This function must run before the caches resume.
+///
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/port/esp32p4/pmu_sleep.c#L480-L525>.
+#[crate::ram(unstable(checked))]
+pub(crate) fn pmu_sleep_finish(saved: &SavedState) {
+    wait_for_efuse_idle();
+
+    if let Some(mpll_mhz) = saved.mpll_mhz {
+        clocks::set_mpll_power(true);
+        regi2c::I2C_MPLL_IR_CAL_EXT_CAP.write_field(3);
+        crate::rom::ets_delay_us(10);
+        clocks::set_mpll_frequency(mpll_mhz);
+    }
+    if let Some(source) = saved.psram_clk_src {
+        set_psram_clock(source, true);
+        hold_psram_pins(false);
     }
 }

@@ -197,7 +197,7 @@ async fn session(
     with_timeout(IO_TIMEOUT, async {
         loop {
             if handle_message(read_message(socket, message).await?, &mut weather)? {
-                return Ok(());
+                return Ok::<(), &'static str>(());
             }
         }
     })

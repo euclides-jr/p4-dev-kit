@@ -57,7 +57,10 @@ pub enum SocResetReason {
 ///   - TOP: power_pd_top_cntl (system top-level)
 ///   - CNNT: power_pd_cnnt_cntl (connectivity, eco5 new -- replaces hpaon/hpcpu/hpwifi)
 ///   - HPMEM: power_pd_hpmem_cntl (HP memory)
+///   - CPU: power_pd_hp_cpu_cntl (the CPU that a light sleep with retention powers down)
 ///   - LPPERI: power_pd_lpperi_cntl (LP peripherals, eco5 new)
+///
+/// esp-idf clears the same flags for TOP, CNNT, HPMEM and CPU (`esp32p4/pmu_init.c:142-160`).
 fn pmu_power_domain_force_default() {
     let pmu = PMU::regs();
 
@@ -89,6 +92,17 @@ fn pmu_power_domain_force_default() {
         w.force_hp_mem_no_reset().bit(false);
         w.force_hp_mem_no_iso().bit(false);
         w.force_hp_mem_pd().bit(false)
+    });
+
+    // PMU_HP_PD_CPU. A force flag here keeps the CPU domain powered through a sleep that asks for
+    // the power-down, so a light sleep with CPU retention needs this clear.
+    pmu.power_pd_hp_cpu_cntl().modify(|_, w| {
+        w.force_hp_cpu_reset().bit(false);
+        w.force_hp_cpu_iso().bit(false);
+        w.force_hp_cpu_pu().bit(false);
+        w.force_hp_cpu_no_reset().bit(false);
+        w.force_hp_cpu_no_iso().bit(false);
+        w.force_hp_cpu_pd().bit(false)
     });
 
     // PMU_LP_PD_LPPERI (eco5 new)
@@ -198,6 +212,11 @@ bitfield::bitfield! {
     pub bool, slp_logic_xpd  , set_slp_logic_xpd  : 17;
     pub bool, xpd            , set_xpd            : 18;
     pub u8,   slp_mem_dbias  , set_slp_mem_dbias  : 22, 19;
+    /// Powers the flash LDO channel VO1.
+    ///
+    /// The field is bit 3 of [`Self::slp_mem_dbias`].
+    /// See <https://github.com/espressif/esp-idf/blob/e4df0c12f70daf0a7958e586e223c519fa9a1576/components/esp_hal_pmu/esp32p4/include/hal/pmu_ll.h#L235-L239>.
+    pub bool, xpd_0p1a       , set_xpd_0p1a       : 22;
     pub u8,   slp_logic_dbias, set_slp_logic_dbias: 26, 23;
     pub u8,   dbias          , set_dbias          : 31, 27;
 }
@@ -395,11 +414,14 @@ fn pmu_hp_system_init() {
         w.hp_sleep_pd_cur().bit(true);
         w.sleep().bit(true)
     });
+    let mut hp_sleep_regulator0 = HpAnalogRegulator0::default();
+    hp_sleep_regulator0.set_xpd_0p1a(true);
+    let slp_mem_dbias = hp_sleep_regulator0.slp_mem_dbias();
     pmu.hp_sleep_hp_regulator0().modify(|_, w| unsafe {
         w.hp_sleep_hp_regulator_slp_mem_xpd().bit(false);
         w.hp_sleep_hp_regulator_slp_logic_xpd().bit(false);
         w.hp_sleep_hp_regulator_xpd().bit(true);
-        w.hp_sleep_hp_regulator_slp_mem_dbias().bits(1);
+        w.hp_sleep_hp_regulator_slp_mem_dbias().bits(slp_mem_dbias);
         w.hp_sleep_hp_regulator_slp_logic_dbias().bits(0)
     });
     pmu.hp_sleep_backup().write(|w| unsafe { w.bits(0) });

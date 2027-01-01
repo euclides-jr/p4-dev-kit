@@ -8,20 +8,22 @@
 crate::unstable_module! {
     pub mod clocks;
     pub mod trng;
+    // The light sleep path stalls the other core, and it is not gated on the feature.
+    pub mod cpu_control;
 }
-#[cfg(feature = "unstable")]
-pub mod cpu_control;
+#[cfg(all(cache_livelock_workaround, feature = "rt"))]
+pub(crate) mod cache_livelock;
 pub mod gpio;
 pub(crate) mod regi2c;
 
 pub(crate) use esp32 as pac;
 
-#[cfg(i2s_driver_supported)]
-#[cfg_attr(not(feature = "unstable"), allow(unused))]
-pub(crate) fn i2s_sclk_frequency() -> u32 {
-    clocks::pll_f160m_clk_frequency()
-}
-
 pub(crate) unsafe fn configure_cpu_caches() {}
 
-pub(crate) fn pre_init() {}
+pub(crate) fn pre_init() {
+    // A debugger reset can leave the APP CPU running ROM code. That code fails when the
+    // application uses the memory of the ROM. Matches ESP-IDF's single-core startup.
+    crate::peripherals::DPORT::regs()
+        .appcpu_ctrl_b()
+        .modify(|_, w| w.appcpu_clkgate_en().clear_bit());
+}

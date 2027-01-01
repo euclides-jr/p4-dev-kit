@@ -1,4 +1,3 @@
-#![cfg_attr(docsrs, procmacros::doc_replace)]
 //! # Interrupt support
 //!
 //! This module contains code to configure and handle peripheral interrupts.
@@ -19,32 +18,49 @@
 //!
 //! Peripheral drivers manage interrupts for you. Where appropriate, a `set_interrupt_handler`
 //! function is provided to register a function that handles interrupts at a chosen priority
-//! level. Interrupt handler functions need to be marked by the [`#[handler]`]
+//! level. Interrupt handler functions need to be marked by the [`#[handler]`][crate::handler]
 //! attribute. These drivers also provide `listen` and `unlisten` functions that control whether an
 //! interrupt will be generated for the matching event or not. For more information and examples,
 //! consult the documentation of the specific peripheral drivers.
 //!
 //! If you are writing your own peripheral driver, you will need to first register interrupt
-//! handlers using the [peripheral singletons'] `bind_X_interrupt` functions. You can use the
-//! matching `enable` and `disable` functions to control the peripheral interrupt in the interrupt
-//! matrix, or you can, depending on the peripheral, set or clear the appropriate enable bits in the
-//! `int_ena` register.
+//! handlers using the [peripheral singletons'][crate::peripherals::I2C0] `bind_X_interrupt`
+//! functions. You can use the matching `enable` and `disable` functions to control the peripheral
+//! interrupt in the interrupt matrix, or you can, depending on the peripheral, set or clear the
+//! appropriate enable bits in the `int_ena` register.
 //!
-//! [`#[handler]`]: crate::handler
-//! [peripheral singletons']: crate::peripherals::I2C0
-//!
-//! ## Software interrupts
+//! ## Software Interrupts
 //!
 //! The [`software`] module implements software interrupts using peripheral interrupt signals.
 #![cfg_attr(
     multi_core,
-    doc = "This mechanism can be used to implement efficient cross-core communication."
+    doc = "Those signals can also carry cross-core communication."
+)]
+#![cfg_attr(
+    multi_core,
+    doc = "
+## Inter-Processor Call (IPC)
+
+The [`ipc`] module queues requests on a CPU, and raises the IPC interrupt of that CPU.
+"
+)]
+#![cfg_attr(
+    all(feature = "rt", multi_core, xtensa),
+    doc = "The HAL reserves `FROM_CPU_INTR0` and `FROM_CPU_INTR1` for this path."
+)]
+#![cfg_attr(
+    all(feature = "rt", single_core, context_switch_source = "from_cpu"),
+    doc = "The HAL reserves `FROM_CPU_INTR0` to switch tasks."
+)]
+#![cfg_attr(
+    all(feature = "rt", context_switch_source = "software0"),
+    doc = "
+## Context Switching
+
+The HAL defines the `Software0` interrupt handler, and switches tasks in that interrupt.
+"
 )]
 
-#[cfg(riscv)]
-pub use self::riscv::*;
-#[cfg(xtensa)]
-pub use self::xtensa::*;
 use crate::{peripherals::Interrupt, system::Cpu};
 
 cfg_select! {
@@ -58,15 +74,22 @@ cfg_select! {
     }
 }
 
-#[cfg(riscv)]
-mod riscv;
-#[cfg(xtensa)]
-mod xtensa;
+#[cfg_attr(riscv, path = "riscv.rs")]
+#[cfg_attr(xtensa, path = "xtensa.rs")]
+mod arch;
+pub use arch::*;
 
 use crate::pac;
 
-unstable_driver! {
+unstable_module! {
     pub mod software;
+
+    #[cfg(multi_core)]
+    pub mod ipc;
+
+    #[cfg(feature = "rt")]
+    #[doc(hidden)]
+    pub mod __rtos_implementation;
 }
 
 #[cfg(feature = "rt")]
@@ -94,14 +117,10 @@ pub const DEFAULT_INTERRUPT_HANDLER: InterruptHandler = InterruptHandler::new(
 /// [`InterruptHandler`].
 #[instability::unstable]
 pub trait InterruptConfigurable: crate::private::Sealed {
-    #[cfg_attr(
-        not(multi_core),
-        doc = "Registers an interrupt handler for the peripheral."
-    )]
-    #[cfg_attr(
-        multi_core,
-        doc = "Registers an interrupt handler for the peripheral on the current core."
-    )]
+    #[doc = cfg_select! {
+        multi_core => "Registers an interrupt handler for the peripheral on the current core.",
+        _ => "Registers an interrupt handler for the peripheral.",
+    }]
     #[doc = ""]
     /// Replaces any previously registered interrupt handlers. Some peripherals
     /// offer a shared interrupt handler for multiple purposes. The caller must
@@ -188,6 +207,7 @@ const STATUS_WORDS: usize = property!("interrupts.status_registers");
 #[derive(Clone, Copy, Default, Debug)]
 #[instability::unstable]
 pub struct InterruptStatus {
+    // Every set bit names a variant of `Interrupt`.
     status: [u32; STATUS_WORDS],
 }
 
@@ -240,72 +260,52 @@ impl InterruptStatus {
         match cpu {
             Cpu::ProCpu => {
                 cfg_select! {
-                    esp32s31 => {
-                        if word == 5 {
-                            // Discontiguous, cannot be part of the standard status array
-                            return INTERRUPT_CORE0::regs().core_0_intr_status5().read().bits()
-                                & 0x1ff;
-                        }
-                        INTERRUPT_CORE0::regs()
-                            .core_0_intr_status(word)
-                            .read()
-                            .bits()
-                    }
                     esp32p4 => {
                         if word == 4 {
                             // Discontiguous, cannot be part of the standard status array
                             return INTERRUPT_CORE0::regs().core_0_intr_status4().read().bits();
                         }
-                        INTERRUPT_CORE0::regs()
-                            .core_0_intr_status(word)
-                            .read()
-                            .bits()
                     }
-                    _ => INTERRUPT_CORE0::regs()
-                        .core_0_intr_status(word)
-                        .read()
-                        .bits(),
+                    _ => {}
                 }
+
+                INTERRUPT_CORE0::regs()
+                    .core_0_intr_status(word)
+                    .read()
+                    .bits()
             }
             #[cfg(multi_core)]
             Cpu::AppCpu => {
                 cfg_select! {
-                    esp32s31 => {
-                        if word == 5 {
-                            // Discontiguous, cannot be part of the standard status array
-                            return INTERRUPT_CORE1::regs().core_1_intr_status5().read().bits()
-                                & 0x1ff;
-                        }
-                        INTERRUPT_CORE1::regs()
-                            .core_1_intr_status(word)
-                            .read()
-                            .bits()
-                    }
                     esp32p4 => {
                         if word == 4 {
                             // Discontiguous, cannot be part of the standard status array
                             return INTERRUPT_CORE1::regs().core_1_intr_status4().read().bits();
                         }
-                        INTERRUPT_CORE1::regs()
-                            .core_1_intr_status(word)
-                            .read()
-                            .bits()
                     }
-                    _ => INTERRUPT_CORE1::regs()
-                        .core_1_intr_status(word)
-                        .read()
-                        .bits(),
+                    _ => {}
                 }
+
+                INTERRUPT_CORE1::regs()
+                    .core_1_intr_status(word)
+                    .read()
+                    .bits()
             }
         }
     }
 
     /// Returns the status of peripheral interrupts.
+    ///
+    /// A status bit with no [`Interrupt`] variant reads as clear.
     #[instability::unstable]
     pub fn current() -> InterruptStatus {
         let cpu = Cpu::current();
         InterruptStatus {
-            status: core::array::from_fn(|word| Self::interrupt_status_word(cpu, word)),
+            // `Interrupt::MASK` and the status registers can have different word counts.
+            status: core::array::from_fn(|word| {
+                Self::interrupt_status_word(cpu, word)
+                    & Interrupt::MASK.get(word).copied().unwrap_or(0)
+            }),
         }
     }
 
@@ -317,8 +317,9 @@ impl InterruptStatus {
 
     /// Sets the given interrupt status bit.
     #[instability::unstable]
-    pub fn set(&mut self, interrupt: u8) {
-        self.status[interrupt as usize / 32] |= 1 << (interrupt % 32);
+    pub fn set(&mut self, interrupt: Interrupt) {
+        let interrupt = interrupt as usize;
+        self.status[interrupt / 32] |= 1 << (interrupt % 32);
     }
 
     /// Returns an iterator over the set interrupt status bits.
@@ -340,15 +341,17 @@ pub struct InterruptStatusIterator {
 }
 
 impl Iterator for InterruptStatusIterator {
-    type Item = u8;
+    type Item = Interrupt;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         for i in self.idx..STATUS_WORDS {
-            if self.status.status[i] != 0 {
-                let bit = self.status.status[i].trailing_zeros();
+            if let Some(bit) = self.status.status[i].lowest_one() {
                 self.status.status[i] ^= 1 << bit;
                 self.idx = i;
-                return Some((bit + 32 * i as u32) as u8);
+                let nr = (bit + 32 * i as u32) as u16;
+                // SAFETY: every set bit in `InterruptStatus` names a variant of `Interrupt`.
+                return Some(unsafe { core::mem::transmute::<u16, Interrupt>(nr) });
             }
         }
         self.idx = usize::MAX;
@@ -409,13 +412,16 @@ pub fn bound_handler(interrupt: Interrupt) -> Option<IsrCallback> {
 /// Only one interrupt handler can be bound to a peripheral interrupt.
 #[instability::unstable]
 pub fn bind_handler(interrupt: Interrupt, handler: InterruptHandler) {
+    bind_vector(interrupt, handler);
+    enable(interrupt, handler.priority());
+}
+
+/// Binds `handler` to `interrupt` without enabling the peripheral interrupt.
+pub(crate) fn bind_vector(interrupt: Interrupt, handler: InterruptHandler) {
     unsafe {
         let vector = vector_entry(interrupt);
-
         let ptr = (&raw const vector._handler).cast::<usize>().cast_mut();
 
-        // On RISC-V MCUs we may be protecting the trap section using a watchpoint.
-        // If we do, we need to temporarily disable this protection.
         #[cfg(all(riscv, write_vec_table_monitoring))]
         if crate::soc::trap_section_protected() {
             crate::debugger::DEBUGGER_LOCK.lock(|| {
@@ -423,13 +429,11 @@ pub fn bind_handler(interrupt: Interrupt, handler: InterruptHandler) {
                 ptr.write_volatile(handler.handler().address());
                 crate::debugger::restore_watchpoint(1, wp);
             });
-            enable(interrupt, handler.priority());
             return;
         }
 
         ptr.write_volatile(handler.handler().address());
     }
-    enable(interrupt, handler.priority());
 }
 
 /// Enables a peripheral interrupt at a given priority, using vectored CPU interrupts.
@@ -481,6 +485,7 @@ pub(crate) fn mapped_to(cpu: Cpu, interrupt: Interrupt) -> Option<CpuInterrupt> 
 }
 
 #[cfg(feature = "rt")]
+#[crate::ram]
 pub(crate) fn mapped_to_raw(cpu: Cpu, interrupt: u32) -> Option<CpuInterrupt> {
     let cpu_intr = match cpu {
         Cpu::ProCpu => INTERRUPT_CORE0::regs()

@@ -2,7 +2,7 @@ use core::future::pending;
 
 use embassy_futures::select::{Either, select};
 use embassy_usb_driver::host::DeviceEvent;
-use embassy_usb_host::{BusRoute, BusState, bus};
+use embassy_usb::host::{BusRoute, BusState, bus};
 use esp_hal::usb::otg::{Usb, embassy_usb_host::Driver};
 use esp_println::println;
 

@@ -51,7 +51,7 @@
 //! (If the user were to clear the interrupt status, we would need to re-enable
 //! it, for PinFuture to detect the completion).
 
-use portable_atomic::{AtomicPtr, Ordering};
+use portable_atomic::Ordering;
 use strum::EnumCount;
 
 #[cfg(feature = "rt")]
@@ -64,29 +64,11 @@ use crate::{
 };
 use crate::{
     gpio::{AnyPin, GPIO_LOCK, GpioBank, InputPin, low_level::set_int_enable},
+    private::CFnPtr,
     ram,
 };
 
-/// Convenience constant for `Option::None` pin
 pub(super) static USER_INTERRUPT_HANDLER: CFnPtr = CFnPtr::new();
-
-pub(super) struct CFnPtr(AtomicPtr<()>);
-impl CFnPtr {
-    pub const fn new() -> Self {
-        Self(AtomicPtr::new(core::ptr::null_mut()))
-    }
-
-    pub fn store(&self, f: extern "C" fn()) {
-        self.0.store(f as *mut (), Ordering::Relaxed);
-    }
-
-    pub fn call(&self) {
-        let ptr = self.0.load(Ordering::Relaxed);
-        if !ptr.is_null() {
-            unsafe { (core::mem::transmute::<*mut (), extern "C" fn()>(ptr))() };
-        }
-    }
-}
 
 #[cfg(feature = "rt")]
 pub(crate) fn bind_default_interrupt_handler() {
@@ -142,8 +124,7 @@ fn default_gpio_interrupt_handler() {
 
             // Disable the remaining interrupts.
             let mut intrs = intrs & !async_pins;
-            while intrs != 0 {
-                let pin_pos = intrs.trailing_zeros();
+            while let Some(pin_pos) = intrs.lowest_one() {
                 intrs -= 1 << pin_pos;
 
                 let pin_nr = pin_pos as u8 + bank.offset();
@@ -247,8 +228,7 @@ fn interrupt_status() -> [(GpioBank, u32); GpioBank::COUNT] {
 #[cfg(single_core)]
 fn handle_async_pins(bank: GpioBank, async_pins: u32, intrs: u32) {
     let mut async_intrs = async_pins & intrs;
-    while async_intrs != 0 {
-        let pin_pos = async_intrs.trailing_zeros();
+    while let Some(pin_pos) = async_intrs.lowest_one() {
         async_intrs -= 1 << pin_pos;
 
         let pin_nr = pin_pos as u8 + bank.offset();
@@ -278,8 +258,7 @@ fn handle_async_pins(bank: GpioBank, async_pins: u32, intrs: u32) {
     // flags, the PinFuture destructor may try to take a critical section which
     // isn't necessary.
     let mut async_intrs = async_pins & intrs;
-    while async_intrs != 0 {
-        let pin_pos = async_intrs.trailing_zeros();
+    while let Some(pin_pos) = async_intrs.lowest_one() {
         async_intrs -= 1 << pin_pos;
 
         let pin_nr = pin_pos as u8 + bank.offset();
@@ -306,8 +285,7 @@ fn handle_async_pins(bank: GpioBank, async_pins: u32, intrs: u32) {
     // waken, but the Future wouldn't actually be resolved, and so it might
     // never wake again.
     let mut async_intrs = async_pins & intrs;
-    while async_intrs != 0 {
-        let pin_pos = async_intrs.trailing_zeros();
+    while let Some(pin_pos) = async_intrs.lowest_one() {
         async_intrs -= 1 << pin_pos;
 
         let pin_nr = pin_pos as u8 + bank.offset();

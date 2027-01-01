@@ -794,8 +794,8 @@ impl BaudRate {
             Self::Custom(timing_config) => timing_config,
         };
 
-        // clock source on ESP32-C6 is xtal (40MHz)
-        #[cfg(esp32c6)]
+        // clock source on ESP32-C6 and ESP32-P4 is xtal (40MHz)
+        #[cfg(any(esp32c6, esp32p4))]
         let timing = TimingConfig {
             baud_rate_prescaler: timing.baud_rate_prescaler / 2,
             ..timing
@@ -908,13 +908,16 @@ where
         crate::interrupt::bind_handler(self.twai.interrupt(), handler);
     }
 
-    /// Sets the bitrate of the bus.
+    /// Sets the bitrate of the bus. Also usable on the configuration
+    /// [`Twai::stop`] returns, to change the bitrate of a driver that has
+    /// been running.
     ///
     /// The timings currently assume an APB_CLK of 80 MHz.
-    fn set_baud_rate(&mut self, baud_rate: BaudRate) {
+    #[instability::unstable]
+    pub fn set_baud_rate(&mut self, baud_rate: BaudRate) {
         // TWAI is clocked from the APB_CLK according to Table 6-4 [ESP32C3 Reference Manual](https://www.espressif.com/sites/default/files/documentation/esp32-c3_technical_reference_manual_en.pdf)
         // Included timings are all for 80MHz so assert that we are running at 80MHz.
-        #[cfg(not(any(esp32h2, esp32c6)))]
+        #[cfg(not(any(esp32h2, esp32c6, esp32p4)))]
         {
             assert!(crate::soc::clocks::apb_clk_frequency() == 80_000_000);
         }
@@ -1017,6 +1020,13 @@ where
             .write(|w| unsafe { w.err_warning_limit().bits(limit) });
     }
 
+    /// Sets the operating mode the driver starts in ([`Self::start`]). Also
+    /// usable on the configuration [`Twai::stop`] returns.
+    #[instability::unstable]
+    pub fn set_operating_mode(&mut self, mode: TwaiMode) {
+        self.mode = mode;
+    }
+
     /// Sets the operating mode based on provided option.
     fn set_mode(&self, mode: TwaiMode) {
         self.regs().mode().modify(|_, w| {
@@ -1054,6 +1064,8 @@ where
 
         // Clear any interrupts by reading the status register
         let _ = self.regs().int_raw().read();
+
+        self.twai.async_state().counts.reset();
 
         // Put the peripheral into operation mode by clearing the reset mode bit.
         self.regs().mode().modify(|_, w| w.reset_mode().clear_bit());
@@ -1212,6 +1224,13 @@ where
         self.regs().tx_err_cnt().read().tx_err_cnt().bits()
     }
 
+    /// What the controller has reported since the driver was started (see
+    /// [`ErrorCounts`])
+    #[instability::unstable]
+    pub fn error_counts(&self) -> ErrorCounts {
+        self.twai.async_state().counts.snapshot()
+    }
+
     /// Returns whether the controller is in a bus off state.
     pub fn is_bus_off(&self) -> bool {
         self.regs().status().read().bus_off_st().bit_is_set()
@@ -1269,6 +1288,14 @@ where
     /// Receives a TWAI frame from the TWAI bus.
     pub fn receive(&mut self) -> nb::Result<EspTwaiFrame, EspTwaiError> {
         self.rx.receive()
+    }
+
+    /// Borrows the receiving and transmitting halves. Unlike [`Self::split`]
+    /// the driver stays whole, so it can still be stopped and reconfigured
+    /// ([`Self::stop`]) once they are no longer in use.
+    #[instability::unstable]
+    pub fn split_mut(&mut self) -> (&mut TwaiRx<'d, Dm>, &mut TwaiTx<'d, Dm>) {
+        (&mut self.rx, &mut self.tx)
     }
 
     /// Consumes this `Twai` instance and splits it into transmitting and
@@ -1352,6 +1379,13 @@ where
         self.twai.register_block()
     }
 
+    /// What the controller has reported since the driver was started (see
+    /// [`ErrorCounts`])
+    #[instability::unstable]
+    pub fn error_counts(&self) -> ErrorCounts {
+        self.twai.async_state().counts.snapshot()
+    }
+
     /// Receives a frame.
     pub fn receive(&mut self) -> nb::Result<EspTwaiFrame, EspTwaiError> {
         let status = self.regs().status().read();
@@ -1367,7 +1401,11 @@ where
         }
 
         // Check if the packet in the receive buffer is valid or overrun.
-        if status.miss_st().bit_is_set() {
+        if head_entry_is_overrun(self.regs()) {
+            // The FIFO entry is what is left of an overrun, not a frame:
+            // release it, or every later call would report it again. The
+            // async interrupt handler does the same.
+            release_overrun_entry(self.regs());
             return nb::Result::Err(nb::Error::Other(EspTwaiError::EmbeddedHAL(
                 ErrorKind::Overrun,
             )));
@@ -1399,6 +1437,36 @@ pub enum TwaiInterrupt {
     /// error warning limit in either direction, or the controller entered or
     /// left the bus-off state.
     ErrorWarning,
+}
+
+/// What the controller has reported since the driver was last started
+/// ([`TwaiConfiguration::start`]), as counted by the async driver's interrupt
+/// handler (a blocking driver counts nothing).
+///
+/// Bus errors are classified from the error code capture register as
+/// ESP-IDF does: bit, form and stuff errors by type, an acknowledgement
+/// error by the ACK slot segment, anything else as `other`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+#[instability::unstable]
+pub struct ErrorCounts {
+    /// Bit errors
+    pub bit: u32,
+    /// Form errors
+    pub form: u32,
+    /// Stuff errors
+    pub stuff: u32,
+    /// Acknowledgement errors: nobody acknowledged a transmitted frame
+    pub acknowledge: u32,
+    /// Other bus errors
+    pub other: u32,
+    /// Arbitration lost while transmitting (the controller retries)
+    pub arbitration_lost: u32,
+    /// Frames lost in the controller: its receive FIFO overran
+    pub overrun: u32,
+    /// Frames lost because the driver's receive queue was full
+    pub queue_full: u32,
 }
 
 /// Errors that can occur when interacting with the TWAI peripheral.
@@ -1546,6 +1614,33 @@ fn release_receive_fifo(register_block: &RegisterBlock) {
     register_block.cmd().write(|w| w.release_buf().set_bit());
 }
 
+/// Returns whether the entry at the head of the receive FIFO is what is left of an
+/// overrun, not a frame.
+fn head_entry_is_overrun(register_block: &RegisterBlock) -> bool {
+    let status = register_block.status().read();
+    cfg_select! {
+        // The ESP32 has no per-entry miss status. The data overrun status is set from
+        // the first entry that the overrun overwrote, until it is cleared.
+        esp32 => status.overrun_st().bit_is_set(),
+        _ => status.miss_st().bit_is_set(),
+    }
+}
+
+/// Releases an overrun entry from the receive FIFO.
+fn release_overrun_entry(register_block: &RegisterBlock) {
+    release_receive_fifo(register_block);
+    #[cfg(esp32)]
+    if register_block
+        .rx_message_cnt()
+        .read()
+        .rx_message_counter()
+        .bits()
+        == 0
+    {
+        register_block.cmd().write(|w| w.clr_overrun().set_bit());
+    }
+}
+
 /// Returns whether the peripheral is in the error-passive state, i.e. one of the
 /// error counters has reached 128.
 fn is_error_passive(register_block: &RegisterBlock) -> bool {
@@ -1652,6 +1747,45 @@ impl PrivateInstance for crate::peripherals::TWAI1<'_> {
     }
 }
 
+#[cfg(soc_has_twai2)]
+impl PrivateInstance for crate::peripherals::TWAI2<'_> {
+    fn peripheral(&self) -> crate::system::Peripheral {
+        crate::system::Peripheral::Twai2
+    }
+
+    fn input_signal(&self) -> InputSignal {
+        InputSignal::TWAI2_RX
+    }
+
+    fn output_signal(&self) -> OutputSignal {
+        OutputSignal::TWAI2_TX
+    }
+
+    fn interrupt(&self) -> crate::peripherals::Interrupt {
+        crate::peripherals::Interrupt::TWAI2
+    }
+
+    fn async_handler(&self) -> InterruptHandler {
+        #[handler]
+        fn twai2() {
+            let twai = unsafe { crate::peripherals::TWAI2::steal() };
+            asynch::handle_interrupt(twai.register_block(), twai.async_state());
+        }
+
+        twai2
+    }
+
+    #[inline(always)]
+    fn register_block(&self) -> &RegisterBlock {
+        crate::peripherals::TWAI2::regs()
+    }
+
+    fn async_state(&self) -> &asynch::TwaiAsyncState {
+        static STATE: asynch::TwaiAsyncState = asynch::TwaiAsyncState::new();
+        &STATE
+    }
+}
+
 crate::any_peripheral! {
     /// Any TWAI peripheral.
     pub peripheral AnyTwai<'d> {
@@ -1659,6 +1793,8 @@ crate::any_peripheral! {
         Twai0(crate::peripherals::TWAI0<'d>),
         #[cfg(soc_has_twai1)]
         Twai1(crate::peripherals::TWAI1<'d>),
+        #[cfg(soc_has_twai2)]
+        Twai2(crate::peripherals::TWAI2<'d>),
     }
 }
 
@@ -1669,6 +1805,8 @@ impl PrivateInstance for AnyTwai<'_> {
             any::Inner::Twai0(twai) => twai,
             #[cfg(soc_has_twai1)]
             any::Inner::Twai1(twai) => twai,
+            #[cfg(soc_has_twai2)]
+            any::Inner::Twai2(twai) => twai,
         } {
             fn peripheral(&self) -> crate::system::Peripheral;
             fn input_signal(&self) -> InputSignal;
@@ -1688,6 +1826,8 @@ pub trait Instance: PrivateInstance + any::Degrade {}
 impl Instance for crate::peripherals::TWAI0<'_> {}
 #[cfg(soc_has_twai1)]
 impl Instance for crate::peripherals::TWAI1<'_> {}
+#[cfg(soc_has_twai2)]
+impl Instance for crate::peripherals::TWAI2<'_> {}
 impl Instance for AnyTwai<'_> {}
 
 mod asynch {
@@ -1695,6 +1835,8 @@ mod asynch {
 
     use embassy_sync::{channel::Channel, waitqueue::AtomicWaker};
     use esp_sync::RawMutex;
+    // `portable_atomic`: the ESP32-C3 has no atomic read-modify-write
+    use portable_atomic::{AtomicU32, Ordering};
 
     use super::*;
     use crate::rtc_cntl::WakeLock;
@@ -1703,6 +1845,83 @@ mod asynch {
         pub tx_waker: AtomicWaker,
         pub err_waker: AtomicWaker,
         pub rx_queue: Channel<RawMutex, Result<EspTwaiFrame, EspTwaiError>, 32>,
+        pub counts: Counts,
+    }
+
+    /// [`ErrorCounts`], kept by the interrupt handler
+    pub struct Counts {
+        bit: AtomicU32,
+        form: AtomicU32,
+        stuff: AtomicU32,
+        acknowledge: AtomicU32,
+        other: AtomicU32,
+        arbitration_lost: AtomicU32,
+        overrun: AtomicU32,
+        queue_full: AtomicU32,
+    }
+
+    /// ECC: the error type in bits 7-6, the segment in bits 4-0
+    const ECC_TYPE_OTHER: u8 = 3;
+    const ECC_SEGMENT_ACK_SLOT: u8 = 25;
+
+    impl Counts {
+        const fn new() -> Self {
+            Self {
+                bit: AtomicU32::new(0),
+                form: AtomicU32::new(0),
+                stuff: AtomicU32::new(0),
+                acknowledge: AtomicU32::new(0),
+                other: AtomicU32::new(0),
+                arbitration_lost: AtomicU32::new(0),
+                overrun: AtomicU32::new(0),
+                queue_full: AtomicU32::new(0),
+            }
+        }
+
+        fn count(counter: &AtomicU32) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// A bus error, from the error code capture register
+        fn bus_error(&self, ecc: u8) {
+            let counter = match ecc >> 6 {
+                0 => &self.bit,
+                1 => &self.form,
+                2 => &self.stuff,
+                ECC_TYPE_OTHER if ecc & 0x1F == ECC_SEGMENT_ACK_SLOT => &self.acknowledge,
+                _ => &self.other,
+            };
+            Self::count(counter);
+        }
+
+        pub fn reset(&self) {
+            for counter in [
+                &self.bit,
+                &self.form,
+                &self.stuff,
+                &self.acknowledge,
+                &self.other,
+                &self.arbitration_lost,
+                &self.overrun,
+                &self.queue_full,
+            ] {
+                counter.store(0, Ordering::Relaxed);
+            }
+        }
+
+        pub fn snapshot(&self) -> ErrorCounts {
+            let get = |c: &AtomicU32| c.load(Ordering::Relaxed);
+            ErrorCounts {
+                bit: get(&self.bit),
+                form: get(&self.form),
+                stuff: get(&self.stuff),
+                acknowledge: get(&self.acknowledge),
+                other: get(&self.other),
+                arbitration_lost: get(&self.arbitration_lost),
+                overrun: get(&self.overrun),
+                queue_full: get(&self.queue_full),
+            }
+        }
     }
 
     impl Default for TwaiAsyncState {
@@ -1717,6 +1936,7 @@ mod asynch {
                 tx_waker: AtomicWaker::new(),
                 err_waker: AtomicWaker::new(),
                 rx_queue: Channel::new(),
+                counts: Counts::new(),
             }
         }
     }
@@ -1725,8 +1945,8 @@ mod asynch {
         /// Transmits an `EspTwaiFrame` asynchronously over the TWAI bus.
         ///
         /// The transmission is aborted if the future is dropped. The technical
-        /// reference manual does not specifiy if aborting the transmission also
-        /// stops it, in case it is activly transmitting. Therefor it could be
+        /// reference manual does not specify if aborting the transmission also
+        /// stops it, in case it is actively transmitting. Therefore it could be
         /// the case that even though the future is dropped, the frame was sent
         /// anyways.
         ///
@@ -1823,8 +2043,8 @@ mod asynch {
         /// Transmits an `EspTwaiFrame` asynchronously over the TWAI bus.
         ///
         /// The transmission is aborted if the future is dropped. The technical
-        /// reference manual does not specifiy if aborting the transmission also
-        /// stops it, in case it is actively transmitting. Therefor it could be
+        /// reference manual does not specify if aborting the transmission also
+        /// stops it, in case it is actively transmitting. Therefore it could be
         /// the case that even though the future is dropped, the frame was sent
         /// anyways.
         ///
@@ -1864,8 +2084,31 @@ mod asynch {
 
     pub(super) fn handle_interrupt(register_block: &RegisterBlock, async_state: &TwaiAsyncState) {
         let int_raw = register_block.int_raw().read();
-        let int_ena_reg = register_block.int_ena();
-        let int_ena = int_ena_reg.read();
+
+        // Disable the interrupts that fired (except the receive interrupt)
+        // before waking anyone: a woken task on a higher priority executor
+        // runs as soon as it is woken, before this handler returns. A
+        // transmit future polled then enables the transmit interrupt for its
+        // next frame, and clearing the bits afterwards from a copy read
+        // before the wake would disable it again - the next frame's
+        // completion would wake nobody.
+        let int_ena = register_block.int_ena().read();
+        unsafe {
+            register_block
+                .int_ena()
+                .modify(|r, w| w.bits(r.bits() & (!int_raw.bits() | 1)));
+        }
+        // ... except the bus error and arbitration lost interrupts: they only
+        // feed `ErrorCounts`, and reading their capture registers below
+        // re-arms them. Masking them until the next future poll calls
+        // `listen` would drop every error in between. ESP-IDF keeps them
+        // enabled as well.
+        register_block.int_ena().modify(|_, w| {
+            w.bus_err_int_ena()
+                .bit(int_ena.bus_err_int_ena().bit())
+                .arb_lost_int_ena()
+                .bit(int_ena.arb_lost_int_ena().bit())
+        });
 
         // The error warning interrupt fires on every change of the error or
         // bus status. Entering bus-off sets both the bus-off and the error
@@ -1888,7 +2131,6 @@ mod asynch {
         }
 
         if int_raw.rx_int_st().bit_is_set() {
-            let status_reg = register_block.status();
             let rx_queue = &async_state.rx_queue;
 
             // Consumme all pending frames in the Rx FIFO
@@ -1899,9 +2141,10 @@ mod asynch {
                 .bits()
                 > 0
             {
-                let msg = if status_reg.read().miss_st().bit_is_set() {
+                let msg = if head_entry_is_overrun(register_block) {
                     // Current frame is incomplete (Rx FIFO has overrun)
-                    release_receive_fifo(register_block);
+                    release_overrun_entry(register_block);
+                    Counts::count(&async_state.counts.overrun);
                     Err(EspTwaiError::EmbeddedHAL(ErrorKind::Overrun))
                 } else {
                     // Current frame is complete
@@ -1909,8 +2152,10 @@ mod asynch {
                     release_receive_fifo(register_block);
                     Ok(frame)
                 };
-                // Rx queue is full? Stop consuming Rx frames
+                // Rx queue is full? Stop consuming Rx frames. The one just
+                // taken was released already: it is lost, and counted.
                 if rx_queue.try_send(msg).is_err() {
+                    Counts::count(&async_state.counts.queue_full);
                     break;
                 }
             }
@@ -1920,24 +2165,35 @@ mod asynch {
             async_state.tx_waker.wake();
         }
 
+        if int_raw.arb_lost_int_st().bit_is_set() {
+            // Reading the capture register re-arms the interrupt; nothing
+            // else did, so it fired once per driver lifetime
+            let _ = register_block.arb_lost_cap().read();
+            Counts::count(&async_state.counts.arbitration_lost);
+        }
+
         if int_raw.err_warn_int_st().bit_is_set()
             || int_raw.err_passive_int_st().bit_is_set()
             || int_raw.bus_err_int_st().bit_is_set()
         {
-            // We might want to use the error code to gather statistics in the
-            // future.
-            let _ = register_block.err_code_cap().read();
+            // Reading the capture register also re-arms the bus error
+            // interrupt. The error that takes the controller bus-off raises
+            // no bus error interrupt of its own (ESP-IDF counts it from the
+            // error warning interrupt), so it is counted here too.
+            let ecc = register_block.err_code_cap().read().bits() as u8;
+            let status = register_block.status().read();
+            let entered_bus_off = int_raw.err_warn_int_st().bit_is_set()
+                && status.bus_off_st().bit_is_set()
+                && status.err_st().bit_is_set();
+            if int_raw.bus_err_int_st().bit_is_set() || entered_bus_off {
+                async_state.counts.bus_error(ecc);
+            }
             async_state.err_waker.wake();
             // A frame that cannot be transmitted never raises the transmit
             // interrupt, so wake transmitters on errors to let them
             // re-evaluate their pending frame and give up once the peripheral
             // reaches the error-passive or bus-off state.
             async_state.tx_waker.wake();
-        }
-
-        // Clear interrupt request bits
-        unsafe {
-            int_ena_reg.modify(|_, w| w.bits(int_ena.bits() & (!int_raw.bits() | 1)));
         }
     }
 }

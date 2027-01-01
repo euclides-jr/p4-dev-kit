@@ -340,8 +340,7 @@ fn exit_hook() {
     for bank in GpioBank::ALL {
         let mut prepared = PREPARED_PADS.word(bank).swap(0, Ordering::Relaxed);
 
-        while prepared != 0 {
-            let pin = prepared.trailing_zeros();
+        while let Some(pin) = prepared.lowest_one() {
             prepared &= !(1 << pin);
 
             let Some(lp) = lp_number(bank.offset() + pin as u8) else {
@@ -372,8 +371,7 @@ fn collect(buffer: &mut [Armed; MAX_ARMED]) -> (&[Armed], bool) {
         digital |= listening != 0;
 
         let mut participants = listening & LOW_POWER_PADS.word(bank).load(Ordering::Relaxed);
-        while participants != 0 {
-            let pin = participants.trailing_zeros();
+        while let Some(pin) = participants.lowest_one() {
             participants &= !(1 << pin);
 
             // Only a pad that the low-power registers reach enters the mask, so it has a number.
@@ -445,7 +443,7 @@ fn prepare_pad(pin: &Armed, deep: bool) {
 /// peripheral function that drove it. It therefore runs at sleep entry, on the chips that cannot
 /// hold a single pad through a deep sleep, and after the wakeup sources take the holds that they
 /// need.
-#[cfg(sleep_deep_sleep_needs_gpio_isolation)]
+#[cfg(all(sleep_deep_sleep_needs_gpio_isolation, feature = "rt"))]
 pub(crate) fn isolate_pads_for_deep_sleep() {
     use crate::{
         gpio::{AlternateFunction, OutputSignal, io_mux_reg},
@@ -485,4 +483,38 @@ pub(crate) fn isolate_pads_for_deep_sleep() {
             w.mcu_sel().bits(AlternateFunction::GPIO as u8)
         });
     }
+}
+
+/// Isolates digital pads when a power domain that feeds them is powered down.
+///
+/// ESP-IDF does this when `SOC_GPIO_NEED_SOFT_ISOLATE_DURING_PD` is set. The chip can still hold a
+/// single pad, so a held pad is left alone. The pad list comes from `for_each_gpio_soft_isolate`,
+/// which already omits low-power pads and the flash or PSRAM interface.
+#[cfg(all(gpio_need_soft_isolate_during_pd, feature = "rt"))]
+pub(crate) fn isolate_pads_for_deep_sleep() {
+    for_each_gpio_soft_isolate! {
+        ($n:literal) => {
+            isolate_soft_isolate_pad($n);
+        };
+    }
+}
+
+/// Disconnects one digital pad so that a powered-down driver does not increase the sleep current.
+#[cfg(all(gpio_need_soft_isolate_during_pd, feature = "rt"))]
+fn isolate_soft_isolate_pad(gpio: u8) {
+    use crate::gpio::{AlternateFunction, io_mux_reg, low_level};
+
+    if crate::gpio::lp_io::low_level::is_digital_pad_held(gpio) {
+        return;
+    }
+
+    io_mux_reg(gpio).modify(|_, w| unsafe {
+        w.fun_wpu().clear_bit();
+        w.fun_wpd().clear_bit();
+        w.fun_ie().clear_bit();
+        w.mcu_sel().bits(AlternateFunction::GPIO as u8)
+    });
+
+    let bank = low_level::bank(gpio);
+    bank.write_out_en_clear(1 << (gpio - bank.offset()));
 }

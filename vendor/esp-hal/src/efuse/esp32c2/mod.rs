@@ -39,6 +39,15 @@ pub fn block_version() -> (u8, u8) {
     )
 }
 
+/// Returns the factory temperature offset to subtract, in tenths of a degree Celsius.
+///
+/// See <https://github.com/espressif/esp-idf/blob/d445e947156f276dfe0db5804e4edf6ae90fe6fb/components/esp_hal_ana_conv/esp32c2/include/hal/temperature_sensor_ll.h#L166-L173>.
+#[instability::unstable]
+pub fn temperature_sensor_calibration() -> Option<i16> {
+    let value = super::read_field_le::<u16>(TEMP_CALIB);
+    Some(super::sign_magnitude(u32::from(value), 8) as i16)
+}
+
 /// Returns the version of RTC calibration block.
 ///
 /// see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c2/esp_efuse_rtc_calib.c#L14>
@@ -59,13 +68,15 @@ pub fn rtc_calib_init_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u1
         return None;
     }
 
+    // Only 0 dB and 11 dB have hardware calibration data. ESP-IDF programs no offset for the
+    // others rather than self-calibrating them.
+    if matches!(atten, Attenuation::_2p5dB | Attenuation::_6dB) {
+        return Some(0);
+    }
+
     // see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c2/esp_efuse_table.csv#L94>
     let diff_code0: u16 = super::read_field_le(ADC1_INIT_CODE_ATTEN0);
-    let code0 = if diff_code0 & (1 << 7) != 0 {
-        2160 - (diff_code0 & 0x7f)
-    } else {
-        2160 + diff_code0
-    };
+    let code0 = (2160 + super::sign_magnitude(diff_code0 as u32, 7)) as u16;
 
     if matches!(atten, Attenuation::_0dB) {
         return Some(code0);
@@ -80,13 +91,16 @@ pub fn rtc_calib_init_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u1
 
 /// Returns the ADC reference point voltage for specified attenuation in millivolts.
 ///
+/// Returns `None` for attenuations without a reference point on this chip
+/// (2.5 dB and 6 dB only have init codes, not line-fitting data).
+///
 /// see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c2/esp_efuse_rtc_calib.c#L65>
 #[instability::unstable]
-pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> u16 {
+pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16> {
     match atten {
-        Attenuation::_0dB => 400,
-        Attenuation::_11dB => 1370,
-        _ => panic!("Unsupported attenuation"),
+        Attenuation::_0dB => Some(400),
+        Attenuation::_11dB => Some(1370),
+        _ => None,
     }
 }
 
@@ -101,13 +115,14 @@ pub fn rtc_calib_cal_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16
         return None;
     }
 
+    // Only 0 dB and 11 dB have a reference point.
+    if matches!(atten, Attenuation::_2p5dB | Attenuation::_6dB) {
+        return None;
+    }
+
     // see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c2/esp_efuse_table.csv#L96>
     let diff_code0: u16 = super::read_field_le(ADC1_CAL_VOL_ATTEN0);
-    let code0 = if diff_code0 & (1 << 7) != 0 {
-        1540 - (diff_code0 & 0x7f)
-    } else {
-        1540 + diff_code0
-    };
+    let code0 = (1540 + super::sign_magnitude(diff_code0 as u32, 7)) as u16;
 
     if matches!(atten, Attenuation::_0dB) {
         return Some(code0);
@@ -115,11 +130,9 @@ pub fn rtc_calib_cal_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16
 
     // see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c2/esp_efuse_table.csv#L97>
     let diff_code11: u16 = super::read_field_le(ADC1_CAL_VOL_ATTEN3);
-    let code11 = if diff_code0 & (1 << 5) != 0 {
-        code0 - (diff_code11 & 0x1f)
-    } else {
-        code0 + diff_code11
-    } - 123;
+    // The diff is subtracted from the attenuation-0 reference point, so a negative diff raises
+    // the code.
+    let code11 = (code0 as i32 - super::sign_magnitude(diff_code11 as u32, 5) - 123) as u16;
 
     Some(code11)
 }

@@ -646,7 +646,7 @@ async fn print_lease(stack: Stack<'_>) {
 pub async fn run(
     slot: Slot<'static, 1, Async>,
     mut reset: Output<'static>,
-    flash: esp_storage::FlashStorage<'static>,
+    flash: esp_hal::flash::Flash<'static, esp_hal::Blocking>,
     spawner: embassy_executor::Spawner,
 ) {
     let password = PASSWORD.strip_suffix(b"\n").unwrap_or(PASSWORD);

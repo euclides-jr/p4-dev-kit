@@ -55,6 +55,7 @@ impl CpuClock {
         cpu_clk: Some(CpuClkConfig::Pll),
         rc_fast_clk_div_n: Some(RcFastClkDivNConfig::new(0)),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         low_power_clk: Some(LowPowerClkConfig::RtcSlow),
         timg_calibration_clock: None,
@@ -67,6 +68,7 @@ impl CpuClock {
         cpu_clk: Some(CpuClkConfig::Pll),
         rc_fast_clk_div_n: Some(RcFastClkDivNConfig::new(0)),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         low_power_clk: Some(LowPowerClkConfig::RtcSlow),
         timg_calibration_clock: None,
@@ -79,6 +81,7 @@ impl CpuClock {
         cpu_clk: Some(CpuClkConfig::Pll),
         rc_fast_clk_div_n: Some(RcFastClkDivNConfig::new(0)),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         low_power_clk: Some(LowPowerClkConfig::RtcSlow),
         timg_calibration_clock: None,
@@ -137,6 +140,16 @@ fn configure_xtal_clk_impl(
 }
 
 // PLL_CLK
+
+/// Configures and calibrates the BBPLL again.
+///
+/// The BBPLL loses its analog configuration while the RTC controller powers it down, for example in
+/// a light sleep.
+pub(crate) fn reconfigure_pll(clocks: &mut ClockTree) {
+    if clocks.pll_clk_refcount > 0 {
+        enable_pll_clk_impl(clocks, true);
+    }
+}
 
 fn enable_pll_clk_impl(clocks: &mut ClockTree, en: bool) {
     // regi2c_ctrl_ll_i2c_bbpll_enable
@@ -721,6 +734,10 @@ fn configure_low_power_clk_impl(
     _old_config: Option<LowPowerClkConfig>,
     new_config: LowPowerClkConfig,
 ) {
+    // The divider resets to 255. The Wi-Fi light sleep timer expects the undivided clock.
+    SYSTEM::regs()
+        .bt_lpck_div_int()
+        .modify(|_, w| unsafe { w.bt_lpck_div_num().bits(0) });
     SYSTEM::regs().bt_lpck_div_frac().modify(|_, w| {
         w.lpclk_sel_8m()
             .bit(new_config == LowPowerClkConfig::RcFast);
@@ -742,17 +759,8 @@ fn configure_low_power_clk_impl(
 fn enable_uart_mem_clk_impl(_clocks: &mut ClockTree, en: bool) {
     // TODO: these functions (peripheral bus clock control) should be generated,
     // replacing current PeripheralClockControl code.
-    // Enabling clock should probably not reset the peripheral.
-    let regs = SYSTEM::regs();
-
-    if en {
-        regs.perip_rst_en0()
-            .modify(|_, w| w.uart_mem_rst().bit(true));
-        regs.perip_rst_en0()
-            .modify(|_, w| w.uart_mem_rst().bit(false));
-    }
-
-    regs.perip_clk_en0()
+    SYSTEM::regs()
+        .perip_clk_en0()
         .modify(|_, w| w.uart_mem_clk_en().bit(en));
 }
 
@@ -916,4 +924,24 @@ impl TimgInstance {
                 .bit(new_config == TimgFunctionClockConfig::XtalClk)
         });
     }
+}
+
+// BLE_LP_XTAL_CLK
+
+fn enable_ble_lp_xtal_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+// BLE_LP_CLK
+
+fn enable_ble_lp_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+fn configure_ble_lp_clk_impl(
+    _clocks: &mut ClockTree,
+    _old_config: Option<BleLpClkConfig>,
+    _new_config: BleLpClkConfig,
+) {
+    // The BTDM controller programs the source and divider.
 }

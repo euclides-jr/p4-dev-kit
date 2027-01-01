@@ -3,12 +3,12 @@ use core::alloc::Layout;
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_usb_driver::{
-    EndpointAddress, EndpointInfo, EndpointType,
+    EndpointAddress, EndpointInfo, EndpointInterval, EndpointType,
     host::{HostError, PipeError, UsbHostAllocator, UsbPipe, pipe},
 };
-use embassy_usb_host::{
+use embassy_usb::host::{
     BusHandle,
-    descriptor::{ConfigurationDescriptor, EndpointDescriptor},
+    descriptor::{ConfigurationDescriptorChain, EndpointDescriptor},
     handler::EnumerationInfo,
 };
 use esp_alloc::{HEAP, MemoryCapability};
@@ -101,7 +101,7 @@ struct VideoMode {
     probe_len: u8,
 }
 
-fn find_mode(config: ConfigurationDescriptor<'_>) -> Option<VideoMode> {
+fn find_mode(config: ConfigurationDescriptorChain<'_>) -> Option<VideoMode> {
     let mut probe_len = 26;
     for interface in config
         .iter_interface()
@@ -161,7 +161,7 @@ fn find_mode(config: ConfigurationDescriptor<'_>) -> Option<VideoMode> {
 }
 
 fn stream_endpoint(
-    config: ConfigurationDescriptor<'_>,
+    config: ConfigurationDescriptorChain<'_>,
     interface: u8,
     payload_size: u32,
 ) -> Option<(u8, EndpointDescriptor)> {
@@ -185,18 +185,18 @@ pub async fn stream<'d, A: UsbHostAllocator<'d>>(
     device: &EnumerationInfo,
     descriptors: &[u8],
 ) -> Result<(), StreamError> {
-    let config = ConfigurationDescriptor::try_from_slice(descriptors)?;
+    let config = ConfigurationDescriptorChain::try_from_slice(descriptors)?;
     let Some(mode) = find_mode(config) else {
         return Ok(());
     };
     let mut control = bus.alloc_pipe::<pipe::Control, pipe::InOut>(
         device.device_address,
-        &EndpointInfo {
-            addr: EndpointAddress::from(0),
-            ep_type: EndpointType::Control,
-            max_packet_size: u16::from(device.device_desc.max_packet_size0),
-            interval_ms: 0,
-        },
+        &EndpointInfo::new(
+            EndpointAddress::from(0),
+            EndpointType::Control,
+            u16::from(device.device_desc.max_packet_size0),
+            EndpointInterval::NONE,
+        ),
         device.split(),
     )?;
 
@@ -248,7 +248,7 @@ pub async fn stream<'d, A: UsbHostAllocator<'d>>(
         .await?;
     let mut video = bus.alloc_pipe::<pipe::Isochronous, pipe::In>(
         device.device_address,
-        &endpoint.into(),
+        &endpoint.endpoint_info(device.speed()),
         device.split(),
     )?;
     control

@@ -31,10 +31,14 @@ pub const RTC_CNTL_DBIAS_1V30: u8 = 31;
 pub const RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT: u8 = 5;
 /// No attenuation (no voltage drop) during light sleep.
 pub const RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_NODROP: u8 = 0;
+/// Digital and RTC bias setting for light sleep with RC_FAST and XTAL powered down, about 0.6 V.
+const RTC_CNTL_DBIAS_LIGHTSLEEP_0V6: u8 = 5;
 /// Default attenuation setting during deep sleep, with maximum voltage drop.
 pub const RTC_CNTL_DBG_ATTEN_DEEPSLEEP_DEFAULT: u8 = 15;
 /// No attenuation (no voltage drop) during deep sleep.
 pub const RTC_CNTL_DBG_ATTEN_DEEPSLEEP_NODROP: u8 = 0;
+/// RTC bias setting for deep sleep with RC_FAST running, about 0.83 V.
+const RTC_CNTL_RTC_DBIAS_DEEPSLEEP_RC_FAST: u8 = 0;
 
 /// Default bias setting during sleep mode.
 pub const RTC_CNTL_BIASSLP_SLEEP_DEFAULT: u8 = 1;
@@ -62,6 +66,16 @@ pub const RTC_CNTL_PLL_BUF_WAIT_DEFAULT: u8 = 20;
 pub const RTC_CNTL_XTL_BUF_WAIT_DEFAULT: u8 = 100;
 /// Default number of cycles to wait for the internal 8 MHz clock to stabilize.
 pub const RTC_CNTL_CK8M_WAIT_DEFAULT: u8 = 20;
+/// Wait time for the XTL buffer on a light sleep wakeup, in microseconds.
+pub(super) const RTC_CNTL_XTL_BUF_WAIT_SLP_US: u32 = 250;
+/// Wait time for the PLL buffer on a light sleep wakeup, in RTC slow clock cycles.
+pub(super) const RTC_CNTL_PLL_BUF_WAIT_SLP_CYCLES: u8 = 1;
+/// Wait time for the internal 8 MHz clock on a light sleep wakeup, in RTC slow clock cycles.
+pub(super) const RTC_CNTL_CK8M_WAIT_SLP_CYCLES: u8 = 4;
+/// Delay of the wakeup signal, in RTC slow clock cycles.
+pub(super) const RTC_CNTL_WAKEUP_DELAY_CYCLES: u8 = 5;
+/// Time that the code runs on a light sleep wakeup before the clocks are stable, in microseconds.
+pub(super) const LIGHT_SLEEP_TIME_OVERHEAD_US: u32 = 37;
 /// Default number of cycles required to enable the internal 8 MHz clock.
 pub const RTC_CK8M_ENABLE_WAIT_DEFAULT: u8 = 5;
 
@@ -192,7 +206,10 @@ bitfield::bitfield! {
     /// power down BT
     pub bt_pd_en, set_bt_pd_en: 6;
     /// power down CPU, but not restart when lightsleep.
-    pub cpu_pd_en, set_cpu_pd_en: 7;
+    ///
+    /// Crate-private, because a light sleep derives this from the installed retention memory. A
+    /// CPU power-down without retention loses the CPU state.
+    pub(crate) cpu_pd_en, set_cpu_pd_en: 7;
     /// Powers down Internal 8M oscillator.
     pub int_8m_pd_en, set_int_8m_pd_en: 8;
     /// power down digital peripherals
@@ -230,8 +247,13 @@ impl Default for RtcSleepConfig {
         let mut cfg = Self(Default::default());
         cfg.set_deep_slp_reject(true);
         cfg.set_light_slp_reject(true);
-        cfg.set_rtc_dbias_slp(RTC_CNTL_DBIAS_1V10);
-        cfg.set_dig_dbias_slp(RTC_CNTL_DBIAS_1V10);
+        // Powering RC_FAST down allows the lowest light-sleep voltage. `apply` raises the voltage
+        // when a hook keeps XTAL or RC_FAST running.
+        // https://github.com/espressif/esp-idf/blob/fff9895c82d/components/esp_hw_support/port/esp32c3/rtc_sleep.c#L150-L161
+        cfg.set_int_8m_pd_en(true);
+        cfg.set_rtc_dbias_slp(RTC_CNTL_DBIAS_LIGHTSLEEP_0V6);
+        cfg.set_dig_dbias_slp(RTC_CNTL_DBIAS_LIGHTSLEEP_0V6);
+        cfg.set_dbg_atten_slp(RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT);
 
         // This is the light-sleep config. The main XTAL is powered down in sleep
         // (`xtal_fpu` stays false), so the analog regulator/bias must use the
@@ -278,16 +300,22 @@ fn rtc_sleep_pu(val: bool) {
 
     APB_CTRL::regs().mem_power_up().modify(|_r, w| unsafe {
         w.sram_power_up()
-            .bits(if val { SYSCON_SRAM_POWER_UP } else { 0 })
-            .rom_power_up()
+            .bits(if val { SYSCON_SRAM_POWER_UP } else { 0 });
+        w.rom_power_up()
             .bits(if val { SYSCON_ROM_POWER_UP } else { 0 })
     });
 }
 
 impl RtcSleepConfig {
     /// Configures the RTC for deep sleep mode.
+    ///
+    /// The RTC regulator is off in this mode, for the lowest current.
     pub fn deep() -> Self {
-        // Set up for ultra-low power sleep. Wakeup sources may modify these settings.
+        // Set up for ultra-low power sleep. Wakeup sources may modify these settings. ESP-IDF
+        // uses this mode only on request, and does not support RTC IO inputs or RTC memory at high
+        // temperature in it:
+        // https://github.com/espressif/esp-idf/blob/fff9895c82d/components/esp_hw_support/sleep_modes.c#L3083-L3085
+        // https://github.com/espressif/esp-idf/blob/fff9895c82d/components/esp_hw_support/port/esp32c3/rtc_sleep.c#L115-L125
         let mut cfg = Self::default();
 
         cfg.set_lslp_mem_inf_fpu(false);
@@ -343,6 +371,9 @@ impl RtcSleepConfig {
             rtc_cntl
                 .dig_pwc()
                 .modify(|_, w| w.wifi_force_pd().clear_bit());
+            rtc_cntl
+                .dig_iso()
+                .modify(|_, w| w.wifi_force_iso().clear_bit());
 
             regi2c::I2C_DIG_REG_XPD_RTC_REG.write_field(0);
             regi2c::I2C_DIG_REG_XPD_DIG_REG.write_field(0);
@@ -364,36 +395,28 @@ impl RtcSleepConfig {
             let init_cfg = RtcInitConfig::default();
 
             rtc_cntl.timer3().modify(|_, w| {
-                w
-                    // set wifi timer
-                    .wifi_powerup_timer()
-                    .bits(init_cfg.wifi_powerup_cycles())
-                    .wifi_wait_timer()
-                    .bits(init_cfg.wifi_wait_cycles())
-                    // set bt timer
-                    .bt_powerup_timer()
-                    .bits(init_cfg.bt_powerup_cycles())
-                    .bt_wait_timer()
-                    .bits(init_cfg.bt_wait_cycles())
+                // set wifi timer
+                w.wifi_powerup_timer().bits(init_cfg.wifi_powerup_cycles());
+                w.wifi_wait_timer().bits(init_cfg.wifi_wait_cycles());
+                // set bt timer
+                w.bt_powerup_timer().bits(init_cfg.bt_powerup_cycles());
+                w.bt_wait_timer().bits(init_cfg.bt_wait_cycles())
             });
 
             rtc_cntl.timer4().modify(|_, w| {
                 w.cpu_top_powerup_timer()
-                    .bits(init_cfg.cpu_top_powerup_cycles())
-                    .cpu_top_wait_timer()
-                    .bits(init_cfg.cpu_top_wait_cycles())
-                    // set digital wrap timer
-                    .dg_wrap_powerup_timer()
-                    .bits(init_cfg.dg_wrap_powerup_cycles())
-                    .dg_wrap_wait_timer()
-                    .bits(init_cfg.dg_wrap_wait_cycles())
+                    .bits(init_cfg.cpu_top_powerup_cycles());
+                w.cpu_top_wait_timer().bits(init_cfg.cpu_top_wait_cycles());
+                // set digital wrap timer
+                w.dg_wrap_powerup_timer()
+                    .bits(init_cfg.dg_wrap_powerup_cycles());
+                w.dg_wrap_wait_timer().bits(init_cfg.dg_wrap_wait_cycles())
             });
 
             rtc_cntl.timer6().modify(|_, w| {
                 w.dg_peri_powerup_timer()
-                    .bits(init_cfg.dg_peri_powerup_cycles())
-                    .dg_peri_wait_timer()
-                    .bits(init_cfg.dg_peri_wait_cycles())
+                    .bits(init_cfg.dg_peri_powerup_cycles());
+                w.dg_peri_wait_timer().bits(init_cfg.dg_peri_wait_cycles())
             });
 
             // TODO: something about cali_ocode
@@ -454,21 +477,15 @@ impl RtcSleepConfig {
                 // cancel bbpll force pu if setting no force power up
 
                 rtc_cntl.options0().modify(|_, w| {
-                    w.bbpll_force_pu()
-                        .bit(cfg.bbpll_fpu())
-                        .bbpll_i2c_force_pu()
-                        .bit(cfg.bbpll_fpu())
-                        .bb_i2c_force_pu()
-                        .bit(cfg.bbpll_fpu())
+                    w.bbpll_force_pu().bit(cfg.bbpll_fpu());
+                    w.bbpll_i2c_force_pu().bit(cfg.bbpll_fpu());
+                    w.bb_i2c_force_pu().bit(cfg.bbpll_fpu())
                 });
 
                 rtc_cntl.rtc_cntl().modify(|_, w| {
-                    w.regulator_force_pu()
-                        .clear_bit()
-                        .dboost_force_pu()
-                        .clear_bit()
-                        .dboost_force_pd()
-                        .bit(cfg.rtc_dboost_fpd())
+                    w.regulator_force_pu().clear_bit();
+                    w.dboost_force_pu().clear_bit();
+                    w.dboost_force_pd().bit(cfg.rtc_dboost_fpd())
                 });
 
                 // If this mask is enabled, all soc memories cannot enter power down mode
@@ -485,29 +502,19 @@ impl RtcSleepConfig {
                 rtc_sleep_pu(false);
 
                 rtc_cntl.dig_pwc().modify(|_, w| {
-                    w.dg_wrap_force_pu()
-                        .clear_bit()
-                        .wifi_force_pu()
-                        .clear_bit()
-                        .bt_force_pu()
-                        .clear_bit()
-                        .cpu_top_force_pu()
-                        .clear_bit()
-                        .dg_peri_force_pu()
-                        .clear_bit()
+                    w.dg_wrap_force_pu().clear_bit();
+                    w.wifi_force_pu().clear_bit();
+                    w.bt_force_pu().clear_bit();
+                    w.cpu_top_force_pu().clear_bit();
+                    w.dg_peri_force_pu().clear_bit()
                 });
 
                 rtc_cntl.dig_iso().modify(|_, w| {
-                    w.dg_wrap_force_noiso()
-                        .clear_bit()
-                        .wifi_force_noiso()
-                        .clear_bit()
-                        .bt_force_noiso()
-                        .clear_bit()
-                        .cpu_top_force_noiso()
-                        .clear_bit()
-                        .dg_peri_force_noiso()
-                        .clear_bit()
+                    w.dg_wrap_force_noiso().clear_bit();
+                    w.wifi_force_noiso().clear_bit();
+                    w.bt_force_noiso().clear_bit();
+                    w.cpu_top_force_noiso().clear_bit();
+                    w.dg_peri_force_noiso().clear_bit()
                 });
 
                 // if SYSTEM_CPU_WAIT_MODE_FORCE_ON == 0 , the cpu clk will be closed when cpu
@@ -520,10 +527,8 @@ impl RtcSleepConfig {
                 // cancel digital PADS force no iso
 
                 rtc_cntl.dig_iso().modify(|_, w| {
-                    w.dg_pad_force_unhold()
-                        .clear_bit()
-                        .dg_pad_force_noiso()
-                        .clear_bit()
+                    w.dg_pad_force_unhold().clear_bit();
+                    w.dg_pad_force_noiso().clear_bit()
                 });
             }
 
@@ -552,11 +557,11 @@ impl RtcSleepConfig {
             rtc_sleep_pu(true);
         }
 
+        // https://github.com/espressif/esp-idf/blob/fff9895c82d/components/esp_hw_support/port/esp32c3/rtc_sleep.c#L183-L196
         if self.wifi_pd_en() {
-            rtc_cntl.dig_iso().modify(|_, w| {
-                w.wifi_force_noiso().clear_bit();
-                w.wifi_force_iso().clear_bit()
-            });
+            rtc_cntl
+                .dig_iso()
+                .modify(|_, w| w.wifi_force_noiso().clear_bit());
 
             rtc_cntl.dig_pwc().modify(|_, w| {
                 w.wifi_force_pu().clear_bit();
@@ -566,10 +571,9 @@ impl RtcSleepConfig {
             rtc_cntl.dig_pwc().modify(|_, w| w.wifi_pd_en().clear_bit());
         }
         if self.bt_pd_en() {
-            rtc_cntl.dig_iso().modify(|_, w| {
-                w.bt_force_noiso().clear_bit();
-                w.bt_force_iso().clear_bit()
-            });
+            rtc_cntl
+                .dig_iso()
+                .modify(|_, w| w.bt_force_noiso().clear_bit());
 
             rtc_cntl.dig_pwc().modify(|_, w| {
                 w.bt_force_pu().clear_bit();
@@ -596,15 +600,43 @@ impl RtcSleepConfig {
                 w.pd_cur_monitor().bit(RTC_CNTL_PD_CUR_MONITOR_DEFAULT)
             });
 
-            assert!(!self.pd_cur_slp() || self.bias_sleep_slp());
+            // A crystal that stays on through a light sleep needs the bias current of the active
+            // mode, and digital logic clocked from XTAL or RC_FAST needs the active voltage.
+            let xtal_on = self.xtal_fpu() && !self.deep_slp();
+            let bias_sleep_slp = self.bias_sleep_slp() && !xtal_on;
+            let pd_cur_slp = self.pd_cur_slp() && !xtal_on;
+            // RC_FAST needs the RTC regulator and no voltage drop in a deep sleep.
+            let rc_fast_on = !self.int_8m_pd_en();
+            let rtc_regulator_fpu = self.rtc_regulator_fpu() || (self.deep_slp() && rc_fast_on);
+            let (rtc_dbias_slp, dig_dbias_slp, dbg_atten_slp) = if self.deep_slp() && rc_fast_on {
+                (
+                    RTC_CNTL_RTC_DBIAS_DEEPSLEEP_RC_FAST,
+                    self.dig_dbias_slp(),
+                    RTC_CNTL_DBG_ATTEN_DEEPSLEEP_NODROP,
+                )
+            } else if xtal_on || rc_fast_on {
+                (
+                    RTC_CNTL_DBIAS_1V10,
+                    RTC_CNTL_DBIAS_1V10,
+                    RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_NODROP,
+                )
+            } else {
+                (
+                    self.rtc_dbias_slp(),
+                    self.dig_dbias_slp(),
+                    self.dbg_atten_slp(),
+                )
+            };
 
-            regi2c::I2C_DIG_REG_EXT_RTC_DREG_SLEEP.write_field(self.rtc_dbias_slp());
-            regi2c::I2C_DIG_REG_EXT_DIG_DREG_SLEEP.write_field(self.dig_dbias_slp());
+            assert!(!pd_cur_slp || bias_sleep_slp);
+
+            regi2c::I2C_DIG_REG_EXT_RTC_DREG_SLEEP.write_field(rtc_dbias_slp);
+            regi2c::I2C_DIG_REG_EXT_DIG_DREG_SLEEP.write_field(dig_dbias_slp);
 
             rtc_cntl.bias_conf().modify(|_, w| {
-                w.dbg_atten_deep_slp().bits(self.dbg_atten_slp());
-                w.bias_sleep_deep_slp().bit(self.bias_sleep_slp());
-                w.pd_cur_deep_slp().bit(self.pd_cur_slp())
+                w.dbg_atten_deep_slp().bits(dbg_atten_slp);
+                w.bias_sleep_deep_slp().bit(bias_sleep_slp);
+                w.pd_cur_deep_slp().bit(pd_cur_slp)
             });
 
             if self.deep_slp() {
@@ -643,7 +675,7 @@ impl RtcSleepConfig {
 
             rtc_cntl
                 .rtc_cntl()
-                .modify(|_, w| w.regulator_force_pu().bit(self.rtc_regulator_fpu()));
+                .modify(|_, w| w.regulator_force_pu().bit(rtc_regulator_fpu));
 
             rtc_cntl.clk_conf().modify(|_, w| {
                 w.ck8m_force_pu().bit(!self.int_8m_pd_en());
@@ -672,10 +704,14 @@ impl RtcSleepConfig {
         }
     }
 
-    /// Configures the wakeup options and requests the sleep.
+    /// Configures the wakeup and reject sources of the sleep.
     ///
-    /// The caller waits for the result of the request.
-    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) {
+    /// [`Self::enter_sleep`] requests the sleep after this call. The caller calls
+    /// [`SavedState::restore`] on the return value after [`Self::finish_sleep`].
+    #[crate::ram]
+    pub(crate) fn start_sleep(&self, wakeup_mask: u32, reject_mask: u32) -> SavedState {
+        let cpu_clk = super::SleepCpuClock::switch_to_xtal();
+
         // set bits for what can wake us up
         LPWR::regs()
             .wakeup_state()
@@ -687,7 +723,16 @@ impl RtcSleepConfig {
             .slp_reject_conf()
             .modify(|_, w| unsafe { w.sleep_reject_ena().bits(reject_mask) });
 
+        SavedState { cpu_clk }
+    }
+
+    /// Requests the sleep.
+    ///
+    /// The caller waits for the result of the request.
+    #[inline(always)]
+    pub(crate) fn enter_sleep(&self) -> bool {
         LPWR::regs().state0().modify(|_, w| w.sleep_en().set_bit());
+        super::wait_for_sleep_result()
     }
 
     pub(crate) fn finish_sleep(&self) {
@@ -701,5 +746,18 @@ impl RtcSleepConfig {
         if self.lslp_mem_inf_fpu() {
             rtc_sleep_pu(true);
         }
+    }
+}
+
+/// The state that [`RtcSleepConfig::start_sleep`] changes for the length of the sleep.
+#[must_use]
+pub(crate) struct SavedState {
+    cpu_clk: super::SleepCpuClock,
+}
+
+impl SavedState {
+    /// Restores the state. Runs after a wakeup and after a rejected sleep.
+    pub(crate) fn restore(self) {
+        self.cpu_clk.restore();
     }
 }

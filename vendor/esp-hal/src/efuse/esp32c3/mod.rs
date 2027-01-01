@@ -10,8 +10,6 @@ pub use fields::*;
 pub enum AdcCalibUnit {
     /// Selects efuse calibration data for ADC1.
     ADC1,
-    /// Selects efuse calibration data for ADC2.
-    ADC2,
 }
 
 /// Returns whether SPI boot encryption is enabled.
@@ -40,6 +38,21 @@ pub fn block_version() -> (u8, u8) {
         super::read_field_le::<u8>(BLK_VERSION_MAJOR),
         super::read_field_le::<u8>(BLK_VERSION_MINOR),
     )
+}
+
+/// Returns the factory temperature offset to subtract, in tenths of a degree Celsius.
+///
+/// Returns `None` if the eFuse block does not contain calibration data.
+///
+/// See <https://github.com/espressif/esp-idf/blob/d445e947156f276dfe0db5804e4edf6ae90fe6fb/components/esp_hal_ana_conv/esp32c3/include/hal/temperature_sensor_ll.h#L166-L174>.
+#[instability::unstable]
+pub fn temperature_sensor_calibration() -> Option<i16> {
+    if block_version().0 == 0 {
+        return None;
+    }
+
+    let value = super::read_field_le::<u16>(TEMP_CALIB);
+    Some(super::sign_magnitude(u32::from(value), 8) as i16)
 }
 
 /// Returns the version of RTC calibration block.
@@ -77,13 +90,13 @@ pub fn rtc_calib_init_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u1
 ///
 /// see <https://github.com/espressif/esp-idf/blob/903af13e8/components/efuse/esp32c3/esp_efuse_rtc_calib.c#L49>
 #[instability::unstable]
-pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> u16 {
-    match atten {
+pub fn rtc_calib_cal_mv(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16> {
+    Some(match atten {
         Attenuation::_0dB => 400,
         Attenuation::_2p5dB => 550,
         Attenuation::_6dB => 750,
         Attenuation::_11dB => 1370,
-    }
+    })
 }
 
 /// Returns the ADC reference point digital code for specified attenuation.
@@ -105,11 +118,7 @@ pub fn rtc_calib_cal_code(_unit: AdcCalibUnit, atten: Attenuation) -> Option<u16
         Attenuation::_11dB => ADC1_CAL_VOL_ATTEN3,
     });
 
-    let cal_code = if cal_code & (1 << 9) != 0 {
-        2000 - (cal_code & !(1 << 9))
-    } else {
-        2000 + cal_code
-    };
+    let cal_code = (2000 + super::sign_magnitude(cal_code as u32, 9)) as u16;
 
     Some(cal_code)
 }

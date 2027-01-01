@@ -59,6 +59,7 @@ impl CpuClock {
         syscon_pre_div: None,
         cpu_clk: Some(CpuClkConfig::Pll),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         timg_calibration_clock: None,
     };
@@ -70,6 +71,7 @@ impl CpuClock {
         syscon_pre_div: None,
         cpu_clk: Some(CpuClkConfig::Pll),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         timg_calibration_clock: None,
     };
@@ -81,6 +83,7 @@ impl CpuClock {
         syscon_pre_div: None,
         cpu_clk: Some(CpuClkConfig::Pll),
         rtc_slow_clk: Some(xtal32k::default_rtc_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         timg_calibration_clock: None,
     };
@@ -192,6 +195,16 @@ fn configure_xtal_clk_impl(
 }
 
 // PLL_CLK
+
+/// Configures and calibrates the BBPLL again.
+///
+/// The BBPLL loses its analog configuration while the RTC controller powers it down, for example in
+/// a light sleep. ESP-IDF configures it again before it uses the PLL after a wake.
+pub(crate) fn reconfigure_pll(clocks: &mut ClockTree) {
+    if clocks.pll_clk_refcount > 0 {
+        enable_pll_clk_impl(clocks, true);
+    }
+}
 
 fn enable_pll_clk_impl(clocks: &mut ClockTree, en: bool) {
     // TODO: this should probably be refcounted with APLL, but ESP32 TRM states APLL_CLK is sourced
@@ -363,6 +376,12 @@ fn enable_rc_fast_clk_impl(_clocks: &mut ClockTree, en: bool) {
 // PLL_F160M_CLK
 
 fn enable_pll_f160m_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+// PLL_D2_CLK
+
+fn enable_pll_d2_clk_impl(_clocks: &mut ClockTree, _en: bool) {
     // Nothing to do.
 }
 
@@ -695,17 +714,8 @@ fn configure_rtc_fast_clk_impl(
 fn enable_uart_mem_clk_impl(_clocks: &mut ClockTree, en: bool) {
     // TODO: these functions (peripheral bus clock control) should be generated,
     // replacing current PeripheralClockControl code.
-    // Enabling clock should probably not reset the peripheral.
-    let regs = SYSTEM::regs();
-
-    if en {
-        regs.perip_rst_en()
-            .modify(|_, w| w.uart_mem_rst().bit(true));
-        regs.perip_rst_en()
-            .modify(|_, w| w.uart_mem_rst().bit(false));
-    }
-
-    regs.perip_clk_en()
+    SYSTEM::regs()
+        .perip_clk_en()
         .modify(|_, w| w.uart_mem_clk_en().bit(en));
 }
 
@@ -765,4 +775,24 @@ impl RmtInstance {
                 .modify(|_, w| w.ref_always_on().bit(new_config == RmtSclkConfig::ApbClk));
         }
     }
+}
+
+// BLE_LP_XTAL_CLK
+
+fn enable_ble_lp_xtal_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+// BLE_LP_CLK
+
+fn enable_ble_lp_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+fn configure_ble_lp_clk_impl(
+    _clocks: &mut ClockTree,
+    _old_config: Option<BleLpClkConfig>,
+    _new_config: BleLpClkConfig,
+) {
+    // The BTDM controller programs the source and divider.
 }

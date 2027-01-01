@@ -26,11 +26,6 @@
 #![cfg_attr(esp32c2, doc = "* 120 MHz")]
 #![cfg_attr(not(any(esp32c2, esp32h2)), doc = "* 160 MHz")]
 #![cfg_attr(any(esp32c5, xtensa), doc = "* 240 MHz")]
-//! ### Frozen Clock Frequencies
-//!
-//! Once the clock configuration is applied, the clock frequencies become
-//! `frozen` and cannot be changed.
-//!
 //! ## Examples
 //!
 //! ### Initialize With Different Clock Frequencies
@@ -47,13 +42,18 @@
 
 #[cfg(soc_has_clock_node_lp_slow_clk)]
 use clocks::LpSlowClkConfig;
-#[cfg(all(not(esp32s2), soc_has_clock_node_rtc_slow_clk))]
+#[cfg(soc_has_clock_node_rtc_slow_clk)]
 use clocks::RtcSlowClkConfig;
 #[cfg(soc_has_clock_node_timg_function_clock)]
 use clocks::TimgFunctionClockConfig;
-use portable_atomic::AtomicU32;
 
 pub(crate) mod dividers;
+mod idle;
+
+#[instability::unstable]
+pub use idle::CpuFrequencyLock;
+#[cfg(idle_frequency_scaling)]
+pub(crate) use idle::wait_for_interrupt;
 
 /// # Low-level clock control
 ///
@@ -61,6 +61,26 @@ pub(crate) mod dividers;
 /// This module provides experimental low-level clock control functionality. These functions
 /// can render the device temporarily unusable. Use with caution.
 /// </section>
+#[cfg_attr(
+    esp32s31,
+    doc = r#"
+
+## MPLL rate
+
+`configure_mpll_clk_parked` changes the rate of the running MPLL. PSRAM on the MPLL then moves to
+the timing for the new rate. The change masks the interrupts of the current core for about 2 ms,
+and the other core must be parked.
+
+`configure_mpll_clk` does the same for a caller that holds the clock tree lock. With a started
+PSRAM, it panics if the other core runs.
+
+Ethernet and SDMMC set their dividers from the MPLL rate when they start. Start them after a change
+of the rate. With a started PSRAM, the change needs an optimized build. See
+[Optimization level](crate#optimization-level). With `code-in-psram`, PSRAM runs from the MPLL at
+400 MHz from start-up. So 500 MHz in `ClockConfig::mpll_clk` changes the running MPLL in
+`esp_hal::init`.
+"#
+)]
 #[doc = ""]
 #[instability::unstable]
 pub mod ll {
@@ -114,7 +134,7 @@ impl CpuClock {
         cfg_select! {
             esp32c2 => Self::_120MHz,
             any(esp32c3, esp32c6, esp32c61) => Self::_160MHz,
-            esp32h2 => Self::_96MHz,
+            any(esp32h2, esp32h4) => Self::_96MHz,
             esp32p4 => Self::_400MHz,
             esp32s31 => Self::_320MHz,
             _ => Self::_240MHz,
@@ -214,6 +234,8 @@ pub(crate) fn init(cpu_clock_config: ClockConfig) {
             clocks::McpwmInstance::Mcpwm1.configure_function_clock(clocks, Default::default());
         }
         // Until we have every clock consumer modelled, we should manually keep clocks alive
+        #[cfg(esp32s31)]
+        clocks::request_flash_clock_source(clocks);
         #[cfg(soc_has_clock_node_rc_fast_clk)]
         clocks::request_rc_fast_clk(clocks);
         #[cfg(soc_has_clock_node_rc_slow_clk)]
@@ -232,6 +254,11 @@ pub(crate) fn init(cpu_clock_config: ClockConfig) {
         clocks::request_rc_fast_div_clk(clocks);
         #[cfg(soc_has_clock_node_rtc_slow_clk)]
         clocks::request_rtc_slow_clk(clocks);
+        // esp-println writes to UART0's FIFO without a driver, and the UARTs share this memory.
+        // esp-println is deprecated, but this stays as long as esp-println is supported, see
+        // https://github.com/esp-rs/esp-hal/issues/6860.
+        #[cfg(soc_has_clock_node_uart_mem_clk)]
+        clocks::request_uart_mem_clk(clocks);
     });
 
     calibrate_rtc_slow_clock();
@@ -366,11 +393,32 @@ impl RtcClock {
             });
         }
 
-        TIMG0::regs().rtccalicfg().modify(|_, w| unsafe {
-            w.rtc_cali_max().bits(calibration_cycles as u16);
-            w.rtc_cali_start_cycling().clear_bit();
-            w.rtc_cali_start().set_bit()
-        });
+        let start_calibration = || {
+            TIMG0::regs().rtccalicfg().modify(|_, w| unsafe {
+                w.rtc_cali_max().bits(calibration_cycles as u16);
+                w.rtc_cali_start_cycling().clear_bit();
+                w.rtc_cali_start().set_bit()
+            })
+        };
+        start_calibration();
+
+        // After some resets the timeout flag is already set when the calibration starts, before
+        // any cycle could be counted. Restarting the calibration clears it.
+        #[cfg(not(esp32))]
+        for _ in 0..3 {
+            if TIMG0::regs()
+                .rtccalicfg2()
+                .read()
+                .rtc_cali_timeout()
+                .bit_is_clear()
+            {
+                break;
+            }
+            TIMG0::regs()
+                .rtccalicfg()
+                .modify(|_, w| w.rtc_cali_start().clear_bit());
+            start_calibration();
+        }
 
         // Delay, otherwise the CPU may read back the previous state of the completion flag and skip
         // waiting.
@@ -412,6 +460,13 @@ impl RtcClock {
             }
         };
 
+        #[cfg(esp32h4)]
+        let cali_value = if rtc_clock == TimgCalibrationClockConfig::RcSlowClk {
+            cali_value * property!("timergroup.rc_slow_calibration_multiplier")
+        } else {
+            cali_value
+        };
+
         TIMG0::regs()
             .rtccalicfg()
             .modify(|_, w| w.rtc_cali_start().clear_bit());
@@ -446,7 +501,7 @@ impl RtcClock {
 }
 
 #[cfg(not(soc_has_clock_node_timg_calibration_clock))]
-fn calibrate_rtc_slow_clock() {
+pub(crate) fn calibrate_rtc_slow_clock() {
     // Do nothing until TIMG_CALIBRATION_CLOCK is added to device metadata.
 }
 
@@ -458,9 +513,13 @@ pub(crate) fn calibrate_rtc_slow_clock() {
         esp32s2 => {
             // Can directly measure output of the RTC_SLOW mux
             let slow_clk = TimgCalibrationClockConfig::RtcClk;
+            let rc_slow_selected =
+                unwrap!(ClockTree::with(clocks::rtc_slow_clk_config)) == RtcSlowClkConfig::RcSlow;
         }
         soc_has_clock_node_rtc_slow_clk => {
-            let slow_clk = match unwrap!(ClockTree::with(clocks::rtc_slow_clk_config)) {
+            let slow_clk_config = unwrap!(ClockTree::with(clocks::rtc_slow_clk_config));
+            let rc_slow_selected = slow_clk_config == RtcSlowClkConfig::RcSlow;
+            let slow_clk = match slow_clk_config {
                 RtcSlowClkConfig::RcFast => TimgCalibrationClockConfig::RcFastDivClk,
                 RtcSlowClkConfig::RcSlow => TimgCalibrationClockConfig::RcSlowClk,
                 #[cfg(use_xtal32k)]
@@ -470,7 +529,9 @@ pub(crate) fn calibrate_rtc_slow_clock() {
             };
         }
         soc_has_clock_node_lp_slow_clk => {
-            let slow_clk = match unwrap!(ClockTree::with(clocks::lp_slow_clk_config)) {
+            let slow_clk_config = unwrap!(ClockTree::with(clocks::lp_slow_clk_config));
+            let rc_slow_selected = slow_clk_config == LpSlowClkConfig::RcSlow;
+            let slow_clk = match slow_clk_config {
                 // on S31, clock can not be calibrated to get OSC_SLOW actual frequency
                 #[cfg(all(not(esp32s31), use_xtal32k))]
                 LpSlowClkConfig::OscSlow => TimgCalibrationClockConfig::Xtal32kClk, //?
@@ -488,28 +549,71 @@ pub(crate) fn calibrate_rtc_slow_clock() {
     const SLOW_CLK_SRC_CAL_CYCLES: u32 = 16;
     let cal_val = RtcClock::calibrate(slow_clk, SLOW_CLK_SRC_CAL_CYCLES);
 
+    if cal_val == 0 {
+        panic!("{:?} calibration failed.", slow_clk);
+    }
+
     let reg = cfg_select! {
         esp32s31 => LP_AON::regs().lp_store(1),
         esp32p4 => LP_AON::regs().lp_store1(),
         _ => LP_AON::regs().store1(),
     };
 
-    reg.write(|w| unsafe { w.bits(cal_val) });
-}
+    // The RTC time is the boot time plus the ticks since power-up multiplied by this period. The
+    // boot time takes the difference, so a new period does not move the RTC time.
+    #[cfg(lp_timer_driver_supported)]
+    let ticks = crate::rtc_cntl::time_since_boot_raw();
+    #[cfg(lp_timer_driver_supported)]
+    let old_us = rtc_ticks_to_us(ticks);
 
-static RC_FAST_CAL_VAL: AtomicU32 = AtomicU32::new(0);
+    reg.write(|w| unsafe { w.bits(cal_val) });
+
+    // A period of 0 is not a calibration yet, for example after a power-on reset.
+    #[cfg(lp_timer_driver_supported)]
+    if old_us != 0 {
+        let new_us = rtc_ticks_to_us(ticks);
+        let boot_time_us = crate::rtc_cntl::boot_time_us();
+        crate::rtc_cntl::set_boot_time_us(boot_time_us.wrapping_add(old_us).wrapping_sub(new_us));
+    }
+
+    if rc_slow_selected {
+        let frequency = ((1_000_000u64 << RtcClock::CAL_FRACT) / cal_val as u64) as u32;
+
+        // On some chips, the calibrated clock is RC_SLOW_CLK divided down.
+        let divider = clocks::rc_slow_clk_frequency()
+            / clocks::timg_calibration_clock_source_frequency(slow_clk);
+
+        ClockTree::with(|clocks| clocks::set_rc_slow_clk_frequency(clocks, frequency * divider));
+    }
+}
 
 #[cfg(soc_has_clock_node_timg_calibration_clock)]
 pub(crate) fn calibrate_rtc_fast_clock() {
     // Clock is in order of 10 MHz
     const FAST_CLK_SRC_CAL_CYCLES: u32 = 128;
 
-    let cal_val = RtcClock::calibrate(
-        TimgCalibrationClockConfig::RcFastDivClk,
-        FAST_CLK_SRC_CAL_CYCLES,
-    );
+    ClockTree::with(|clocks| {
+        let (xtal_cycles, calibration_clock_frequency) = RtcClock::measure_rtc_clock(
+            clocks,
+            TimgCalibrationClockConfig::RcFastDivClk,
+            #[cfg(soc_has_clock_node_timg_function_clock)]
+            TimgFunctionClockConfig::XtalClk,
+            FAST_CLK_SRC_CAL_CYCLES,
+        );
 
-    RC_FAST_CAL_VAL.store(cal_val, core::sync::atomic::Ordering::Relaxed);
+        if xtal_cycles == 0 {
+            warn!("RC_FAST_CLK calibration failed");
+            return;
+        }
+
+        // On some chips, the calibration input is RC_FAST_CLK divided by 256.
+        let divider = clocks::rc_fast_clk_frequency() / calibration_clock_frequency.as_hz();
+        let frequency =
+            (clocks::xtal_clk_frequency() as u64 * FAST_CLK_SRC_CAL_CYCLES as u64 * divider as u64
+                / xtal_cycles as u64) as u32;
+
+        clocks::set_rc_fast_clk_frequency(clocks, frequency);
+    });
 }
 
 #[cfg(not(soc_has_clock_node_timg_calibration_clock))]
@@ -541,13 +645,6 @@ pub(crate) fn rtc_slow_cal_period() -> u32 {
     };
 
     reg.read().bits()
-}
-
-/// Reads the calibrated RTC fast clock period from memory.
-#[cfg_attr(not(soc_has_pmu), expect(dead_code))]
-#[cfg_attr(esp32s31, expect(dead_code))]
-pub(crate) fn rtc_fast_cal_period() -> u32 {
-    RC_FAST_CAL_VAL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Converts RTC slow clock ticks to microseconds using the calibrated period.

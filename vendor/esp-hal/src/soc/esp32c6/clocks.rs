@@ -9,15 +9,16 @@
 //!   can only give a rough estimate of their frequency. They can be calibrated separately using a
 //!   known crystal frequency.
 //! - Some of the SOC capabilities are not implemented: I2S external pad clock source, external 32k
-//!   oscillator, LP_DYN_FAST_CLK, APB_DECREASE_DIV (which seems unnecessary to model),
-//!   PCR_CPU_HS_120M_FORCE.
+//!   oscillator, LP_DYN_FAST_CLK, PCR_CPU_HS_120M_FORCE.
 #![allow(dead_code, reason = "Some of this is bound to be unused")]
 #![allow(missing_docs, reason = "Experimental")]
 
 // TODO: This is a temporary place for this, should probably be moved into clocks_ll.
 
 use crate::{
-    peripherals::{I2C_ANA_MST, LP_CLKRST, PCR, PMU, TIMG0},
+    efuse::ChipRevision,
+    peripherals::{I2C_ANA_MST, LP_CLKRST, MODEM_LPCON, PCR, PMU, TIMG0},
+    rtc_cntl::rtc::ICG_NOGATING_SLEEP,
     soc::{regi2c, xtal32k},
 };
 
@@ -56,6 +57,7 @@ impl CpuClock {
         iomux_function_clock: Some(IomuxFunctionClockConfig::PllF80m),
         lp_fast_clk: Some(LpFastClkConfig::RcFastClk),
         lp_slow_clk: Some(xtal32k::default_lp_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         timg_calibration_clock: None,
     };
     const PRESET_160: ClockConfig = ClockConfig {
@@ -73,6 +75,7 @@ impl CpuClock {
         iomux_function_clock: Some(IomuxFunctionClockConfig::PllF80m),
         lp_fast_clk: Some(LpFastClkConfig::RcFastClk),
         lp_slow_clk: Some(xtal32k::default_lp_slow_clk()),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         timg_calibration_clock: None,
     };
 }
@@ -127,6 +130,16 @@ fn configure_xtal_clk_impl(
 }
 
 // PLL_CLK
+
+/// Configures and calibrates the BBPLL again.
+///
+/// The BBPLL loses its analog configuration while the PMU powers it down, for example in a light
+/// sleep. ESP-IDF configures it again before it uses the PLL after a wake.
+pub(crate) fn reconfigure_pll(clocks: &mut ClockTree) {
+    if clocks.pll_clk_refcount > 0 {
+        enable_pll_clk_impl(clocks, true);
+    }
+}
 
 fn enable_pll_clk_impl(_clocks: &mut ClockTree, en: bool) {
     if en {
@@ -327,6 +340,51 @@ fn configure_soc_root_clk_impl(
             SocRootClkConfig::RcFast => 2,
         })
     });
+    update_rom_cpu_frequency();
+}
+
+/// `ets_delay_us` counts CPU cycles, so the ROM must know the CPU frequency.
+fn update_rom_cpu_frequency() {
+    esp_rom_sys::rom::ets_update_cpu_frequency_rom(cpu_clk_frequency() / 1_000_000);
+}
+
+// Idle frequency scaling. These functions write the registers, but do not change the
+// configuration that the clock tree stores.
+
+/// Switches SOC_ROOT_CLK to XTAL_CLK if it is the PLL. Returns whether the clock changed.
+///
+/// CPU_CLK, AHB_CLK and MSPI_FAST_CLK change to XTAL_CLK. APB_CLK changes to XTAL_CLK divided by
+/// the APB divider.
+#[cfg(idle_frequency_scaling)]
+pub(crate) fn switch_cpu_clock_to_xtal(clocks: &mut ClockTree) -> bool {
+    if clocks.soc_root_clk() != Some(SocRootClkConfig::Pll) {
+        return false;
+    }
+    // The LS dividers have no effect while SOC_ROOT_CLK is the PLL.
+    configure_cpu_ls_div_impl(clocks, None, CpuLsDivConfig::new(CpuLsDivDivisor::_0));
+    configure_ahb_ls_div_impl(clocks, None, AhbLsDivConfig::new(AhbLsDivDivisor::_0));
+    configure_mspi_fast_ls_clk_impl(
+        clocks,
+        None,
+        MspiFastLsClkConfig::new(MspiFastLsClkDivisor::_0),
+    );
+    configure_soc_root_clk_impl(clocks, None, SocRootClkConfig::Xtal);
+    true
+}
+
+/// Restores SOC_ROOT_CLK and the LS dividers that the clock tree configures.
+#[cfg(idle_frequency_scaling)]
+pub(crate) fn restore_cpu_clock(clocks: &mut ClockTree) {
+    configure_soc_root_clk_impl(clocks, None, unwrap!(clocks.soc_root_clk()));
+    if let Some(config) = clocks.cpu_ls_div() {
+        configure_cpu_ls_div_impl(clocks, None, config);
+    }
+    if let Some(config) = clocks.ahb_ls_div() {
+        configure_ahb_ls_div_impl(clocks, None, config);
+    }
+    if let Some(config) = clocks.mspi_fast_ls_clk() {
+        configure_mspi_fast_ls_clk_impl(clocks, None, config);
+    }
 }
 
 // CPU_HS_DIV
@@ -343,6 +401,7 @@ fn configure_cpu_hs_div_impl(
     PCR::regs()
         .cpu_freq_conf()
         .modify(|_, w| unsafe { w.cpu_hs_div_num().bits(new_config.divisor() as u8) });
+    update_rom_cpu_frequency();
 }
 
 // CPU_LS_DIV
@@ -359,6 +418,7 @@ fn configure_cpu_ls_div_impl(
     PCR::regs()
         .cpu_freq_conf()
         .modify(|_, w| unsafe { w.cpu_ls_div_num().bits(new_config.divisor() as u8) });
+    update_rom_cpu_frequency();
 }
 
 // AHB_HS_DIV
@@ -395,18 +455,23 @@ fn configure_ahb_ls_div_impl(
 
 // APB_CLK
 
-fn enable_apb_clk_impl(_clocks: &mut ClockTree, _en: bool) {
-    // Nothing to do.
+fn enable_apb_clk_impl(_clocks: &mut ClockTree, en: bool) {
+    crate::soc::enable_apb_frequency_reduction(!en);
 }
 
 fn configure_apb_clk_impl(
     _clocks: &mut ClockTree,
-    _old_config: Option<ApbClkConfig>,
+    old_config: Option<ApbClkConfig>,
     new_config: ApbClkConfig,
 ) {
     PCR::regs()
         .apb_freq_conf()
         .modify(|_, w| unsafe { w.apb_div_num().bits(new_config.divisor() as u8) });
+
+    // No driver uses APB_CLK before the first configuration.
+    if old_config.is_none() {
+        crate::soc::enable_apb_frequency_reduction(true);
+    }
 }
 
 // MSPI_FAST_HS_CLK
@@ -607,14 +672,14 @@ impl ParlIoInstance {
     fn configure_rx_clock_impl(
         self,
         _clocks: &mut ClockTree,
-        _old_config: Option<ParlIoRxClockConfig>,
-        new_config: ParlIoRxClockConfig,
+        _old_config: Option<ParlIoClkConfig>,
+        new_config: ParlIoClkConfig,
     ) {
         PCR::regs().parl_clk_rx_conf().modify(|_, w| unsafe {
             w.parl_clk_rx_sel().bits(match new_config {
-                ParlIoRxClockConfig::XtalClk => 0,
-                ParlIoRxClockConfig::RcFastClk => 2,
-                ParlIoRxClockConfig::PllF240m => 1,
+                ParlIoClkConfig::XtalClk => 0,
+                ParlIoClkConfig::RcFastClk => 2,
+                ParlIoClkConfig::PllF240m => 1,
             })
         });
     }
@@ -630,16 +695,49 @@ impl ParlIoInstance {
     fn configure_tx_clock_impl(
         self,
         _clocks: &mut ClockTree,
-        _old_config: Option<ParlIoTxClockConfig>,
-        new_config: ParlIoTxClockConfig,
+        _old_config: Option<ParlIoClkConfig>,
+        new_config: ParlIoClkConfig,
     ) {
         PCR::regs().parl_clk_tx_conf().modify(|_, w| unsafe {
             w.parl_clk_tx_sel().bits(match new_config {
-                ParlIoTxClockConfig::XtalClk => 0,
-                ParlIoTxClockConfig::RcFastClk => 2,
-                ParlIoTxClockConfig::PllF240m => 1,
+                ParlIoClkConfig::XtalClk => 0,
+                ParlIoClkConfig::RcFastClk => 2,
+                ParlIoClkConfig::PllF240m => 1,
             })
         });
+    }
+}
+
+impl AdcInstance {
+    // ADC_FUNCTION_CLOCK
+
+    fn enable_function_clock_impl(self, _clocks: &mut ClockTree, en: bool) {
+        PCR::regs()
+            .saradc_clkm_conf()
+            .modify(|_, w| w.saradc_clkm_en().bit(en));
+    }
+
+    fn configure_function_clock_impl(
+        self,
+        _clocks: &mut ClockTree,
+        _old_config: Option<AdcFunctionClockConfig>,
+        new_config: AdcFunctionClockConfig,
+    ) {
+        PCR::regs().saradc_clkm_conf().modify(|_, w| unsafe {
+            w.saradc_clkm_sel().bits(match new_config {
+                AdcFunctionClockConfig::Xtal => 0,
+                AdcFunctionClockConfig::PllF80m => 1,
+                AdcFunctionClockConfig::RcFast => 2,
+            })
+        });
+    }
+}
+
+impl PcntInstance {
+    // PCNT_FUNCTION_CLOCK
+
+    fn enable_function_clock_impl(self, _clocks: &mut ClockTree, _en: bool) {
+        // Nothing to do.
     }
 }
 
@@ -747,5 +845,100 @@ impl TimgInstance {
                     TimgWdtClockConfig::RcFastClk => 2,
                 })
             });
+    }
+}
+
+// BLE_LP_XTAL_CLK
+
+/// Returns whether the BLE timer gets the crystal via the Wi-Fi power clock (crystal / 80).
+fn ble_timer_uses_wifi_pwr_clk() -> bool {
+    crate::soc::chip_revision_above(ChipRevision::from_combined(1))
+}
+
+// https://github.com/espressif/esp-idf/blob/ce2100d/components/esp_hw_support/modem/port/esp32c6/modem_clock_impl.c#L335-L348
+fn enable_ble_lp_xtal_clk_impl(_clocks: &mut ClockTree, en: bool) {
+    if !ble_timer_uses_wifi_pwr_clk() {
+        return;
+    }
+
+    // `rtc::init` turns the Wi-Fi power clock on for good.
+    MODEM_LPCON::regs()
+        .clk_conf_power_st()
+        .modify(|r, w| unsafe {
+            let map = r.clk_wifipwr_st_map().bits();
+            w.clk_wifipwr_st_map().bits(if en {
+                map | ICG_NOGATING_SLEEP
+            } else {
+                map & !ICG_NOGATING_SLEEP
+            })
+        });
+}
+
+pub(crate) fn wifi_pwr_clk_runs_in_sleep() -> bool {
+    let map = MODEM_LPCON::regs()
+        .clk_conf_power_st()
+        .read()
+        .clk_wifipwr_st_map()
+        .bits();
+    (map & ICG_NOGATING_SLEEP) != 0
+}
+
+// BLE_LP_RC_SLOW_CLK
+
+fn enable_ble_lp_rc_slow_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do, divisor and gate are configured in BLE_LP_CLK
+    // (see modem_clock_select_lp_clock_source() in modem_clock.c).
+}
+
+// BLE_LP_CLK
+
+fn enable_ble_lp_clk_impl(_clocks: &mut ClockTree, en: bool) {
+    MODEM_LPCON::regs()
+        .clk_conf()
+        .modify(|_, w| w.clk_lp_timer_en().bit(en));
+}
+
+fn configure_ble_lp_clk_impl(
+    _clocks: &mut ClockTree,
+    _old_config: Option<BleLpClkConfig>,
+    new_config: BleLpClkConfig,
+) {
+    let divisor = match new_config {
+        BleLpClkConfig::Xtal => {
+            let mut ratio = xtal_clk_frequency() / ble_lp_xtal_clk_frequency();
+            if ble_timer_uses_wifi_pwr_clk() {
+                ratio /= 80;
+            }
+            ratio - 1
+        }
+        // Divided by 5 (div_num = 4), see esp_bt_rtc_slow_clk_select() in bt.c.
+        BleLpClkConfig::RcSlow => rc_slow_clk_frequency() / ble_lp_rc_slow_clk_frequency() - 1,
+        #[cfg(use_xtal32k)]
+        BleLpClkConfig::Xtal32k => 0,
+    };
+    let sel_xtal32k = cfg_select! {
+        use_xtal32k => new_config == BleLpClkConfig::Xtal32k,
+        _ => false,
+    };
+
+    MODEM_LPCON::regs()
+        .test_conf()
+        .modify(|_, w| w.clk_en().set_bit());
+
+    MODEM_LPCON::regs().lp_timer_conf().modify(|_, w| unsafe {
+        w.clk_lp_timer_sel_osc_slow()
+            .bit(new_config == BleLpClkConfig::RcSlow);
+        w.clk_lp_timer_sel_osc_fast().clear_bit();
+        w.clk_lp_timer_sel_xtal()
+            .bit(new_config == BleLpClkConfig::Xtal);
+        w.clk_lp_timer_sel_xtal32k().bit(sel_xtal32k);
+        w.clk_lp_timer_div_num().bits(divisor as u16)
+    });
+
+    if sel_xtal32k {
+        // 0 routes XTAL32K to the modem 32 kHz input.
+        MODEM_LPCON::regs()
+            .modem_32k_clk_conf()
+            .modify(|_, w| unsafe { w.clk_modem_32k_sel().bits(0) });
     }
 }

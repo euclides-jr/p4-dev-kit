@@ -52,6 +52,7 @@ impl CpuClock {
         cpu_clk: Some(CpuClkConfig::Pll),
         rc_fast_clk_div_n: Some(RcFastClkDivNConfig::new(0)),
         rtc_slow_clk: Some(RtcSlowClkConfig::RcSlow),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         low_power_clk: Some(LowPowerClkConfig::RtcSlow),
         timg_calibration_clock: None,
@@ -64,6 +65,7 @@ impl CpuClock {
         cpu_clk: Some(CpuClkConfig::Pll),
         rc_fast_clk_div_n: Some(RcFastClkDivNConfig::new(0)),
         rtc_slow_clk: Some(RtcSlowClkConfig::RcSlow),
+        ble_lp_clk: Some(BleLpClkConfig::Xtal),
         rtc_fast_clk: Some(RtcFastClkConfig::Rc),
         low_power_clk: Some(LowPowerClkConfig::RtcSlow),
         timg_calibration_clock: None,
@@ -530,6 +532,10 @@ fn configure_low_power_clk_impl(
     _old_config: Option<LowPowerClkConfig>,
     new_config: LowPowerClkConfig,
 ) {
+    // The divider resets to 255. The Wi-Fi light sleep timer expects the undivided clock.
+    SYSTEM::regs()
+        .bt_lpck_div_int()
+        .modify(|_, w| unsafe { w.bt_lpck_div_num().bits(0) });
     SYSTEM::regs().bt_lpck_div_frac().modify(|_, w| {
         w.lpclk_sel_8m()
             .bit(new_config == LowPowerClkConfig::RcFast);
@@ -551,17 +557,8 @@ fn configure_low_power_clk_impl(
 fn enable_uart_mem_clk_impl(_clocks: &mut ClockTree, en: bool) {
     // TODO: these functions (peripheral bus clock control) should be generated,
     // replacing current PeripheralClockControl code.
-    // Enabling clock should probably not reset the peripheral.
-    let regs = SYSTEM::regs();
-
-    if en {
-        regs.perip_rst_en0()
-            .modify(|_, w| w.uart_mem_rst().bit(true));
-        regs.perip_rst_en0()
-            .modify(|_, w| w.uart_mem_rst().bit(false));
-    }
-
-    regs.perip_clk_en0()
+    SYSTEM::regs()
+        .perip_clk_en0()
         .modify(|_, w| w.uart_mem_clk_en().bit(en));
 }
 
@@ -585,6 +582,19 @@ fn configure_timg_calibration_clock_impl(
             TimgCalibrationClockConfig::Xtal32kClk => 2,
         })
     });
+}
+
+impl AdcInstance {
+    // ADC_FUNCTION_CLOCK
+
+    fn enable_function_clock_impl(self, _clocks: &mut ClockTree, en: bool) {
+        crate::peripherals::APB_SARADC::regs()
+            .clkm_conf()
+            .modify(|_, w| unsafe {
+                w.clk_en().bit(en);
+                w.clk_sel().bits(if en { 2 } else { 0 })
+            });
+    }
 }
 
 impl SdmInstance {
@@ -677,4 +687,24 @@ impl TimgInstance {
                 .bit(new_config == TimgWdtClockConfig::XtalClk)
         });
     }
+}
+
+// BLE_LP_XTAL_CLK
+
+fn enable_ble_lp_xtal_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+// BLE_LP_CLK
+
+fn enable_ble_lp_clk_impl(_clocks: &mut ClockTree, _en: bool) {
+    // Nothing to do.
+}
+
+fn configure_ble_lp_clk_impl(
+    _clocks: &mut ClockTree,
+    _old_config: Option<BleLpClkConfig>,
+    _new_config: BleLpClkConfig,
+) {
+    // The BTDM controller programs the source and divider.
 }
